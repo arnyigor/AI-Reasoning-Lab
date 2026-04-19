@@ -9,6 +9,11 @@
         "Accuracy":1.0,
         "Total_Runs":80
     },
+    "qwen3.5-27b":{
+        "Trust_Score":0.9479769376,
+        "Accuracy":1.0,
+        "Total_Runs":70
+    },
     "qwen3.6-35b-a3b":{
         "Trust_Score":0.9479769376,
         "Accuracy":1.0,
