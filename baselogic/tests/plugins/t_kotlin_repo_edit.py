@@ -1,13 +1,10 @@
 import fnmatch
-import logging
 import re
 from dataclasses import dataclass, field
-from textwrap import dedent
-from typing import Any, Dict, List
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
 
 from baselogic.tests.abstract_test_generator import AbstractTestGenerator
-
-log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -21,656 +18,34 @@ class KotlinRepoTask:
     allowed_paths: List[str] = field(default_factory=list)
     forbidden_paths: List[str] = field(default_factory=list)
     expected_changed_files: List[str] = field(default_factory=list)
+    must_contain_in_changed: Dict[str, List[str]] = field(default_factory=dict)
+    forbidden_patterns_in_changed: Dict[str, List[str]] = field(default_factory=dict)
 
 
-class KotlinRepoHard003EditAgentTestGenerator(AbstractTestGenerator):
+class KotlinRepoEditAdversarialHardTestGenerator(AbstractTestGenerator):
     """
-    Hard repo-edit benchmark для Kotlin/JVM.
+    Adversarial repo-edit benchmark for Kotlin.
 
-    Цели дизайна:
-    - 8+ production-файлов
-    - архитектурная ловушка: public report и hidden audit используют разные пути,
-      поэтому поверхностный фикс только в одном месте не проходит
-    - две ложные стратегии исправления:
-      1) починить только calculatePayable(), не трогая pre-tax subtotal и normalizer
-      2) починить ranking comparator, но не убрать service-level take(10)
-    - без Gradle, проверка через execute_kotlin_code()
+    Features:
+    - intentionally vague Task.md
+    - incomplete public contract
+    - two elegant but wrong repair strategies
+    - hidden tests punish architectural mis-fixes
+    - shared subtotal path used by both report and audit
     """
 
-    def __init__(self, test_id: str = "t_kotlin_repo_edit_hard_003"):
+    def __init__(self, test_id: str = "t_kotlin_repo_edit_adversarial_hard"):
         super().__init__(test_id)
-        self.tasks = [self._build_hard_003()]
-
-    def _build_hard_003(self) -> KotlinRepoTask:
-        files = {
-            "Task.md": dedent(
-                """
-                # Task
-
-                Нужно реализовать **settlement engine v4** для отчета по заказам.
-
-                ## Форматы входных строк
-
-                Поддерживаются два формата.
-
-                ### Старый формат
-                ```text
-                orderId|customerId|category|amount|status|updatedAt
-                ```
-
-                ### Новый формат
-                ```text
-                orderId|customerId|category|amount|status|updatedAt|discountCode|shippingCents|loyaltyCents|taxMode|channel|fulfillment
-                ```
-
-                Если используется старый формат, нужно считать:
-                - `discountCode = NONE`
-                - `shippingCents = 0`
-                - `loyaltyCents = 0`
-                - `taxMode = NET`
-                - `channel = ONLINE`
-                - `fulfillment = STANDARD`
-
-                ## Поддерживаемые discountCode
-
-                - `NONE` = 0%
-                - `SAVE10` = 10%
-                - `SAVE20` = 20%
-                - `VIP` = 15%
-                - `FLAT_500` = фиксированная скидка 500 центов только с суммы товара
-
-                ## Поддерживаемые taxMode
-
-                - `NET` = 0%
-                - `VAT20` = 20%
-                - `REDUCED5` = 5%
-
-                ## Поддерживаемые channel
-
-                - `ONLINE`
-                - `STORE`
-                - `PARTNER`
-
-                ## Поддерживаемые fulfillment
-
-                - `STANDARD`
-                - `EXPRESS`
-                - `LOCKER`
-
-                ## Бизнес-правила
-
-                1. Для каждого `orderId` после дедупликации должна остаться только одна запись.
-                2. Дедупликация:
-                   - выбрать запись с максимальным `updatedAt`
-                   - если `updatedAt` одинаковый, выбрать запись с лексикографически большей `rawLine`
-                3. После дедупликации учитываются только записи со статусами:
-                   - `PAID`
-                   - `SHIPPED`
-                4. Скидка применяется только к `amount`.
-                5. `shippingCents` не участвует в скидке.
-                6. Нормализованная shipping-компонента вычисляется так:
-                   - `STANDARD` -> `shippingCents`
-                   - `EXPRESS` -> `shippingCents + 250`
-                   - `LOCKER` -> `max(0, shippingCents - 100)`
-                7. Для `channel = PARTNER` добавляется platform fee `+200` к shipping-компоненте.
-                8. После скидки вычисляется промежуточная сумма:
-                   - `subtotal = discountedItem + normalizedShipping - loyaltyCents`
-                9. `subtotal` не может быть меньше 0.
-                10. Налог применяется к уже нормализованному `subtotal`.
-                11. Процентные скидки и налог округляются вниз до целого числа центов.
-                12. Для `FLAT_500` сумма товара не может уйти ниже 0.
-                13. В новом формате `shippingCents` и `loyaltyCents` должны быть целыми числами >= 0.
-                14. Строки с неизвестным `discountCode`, `taxMode`, `channel` или `fulfillment` невалидны.
-                15. Формат итогового отчета менять нельзя.
-
-                ## Формат итогового отчета
-
-                ```text
-                TOP=[customerId:total:uniqueCategoryCount,...]; ORDERS=<count>; TOTAL=<sum>
-                ```
-
-                Сортировка клиентов:
-                1. total по убыванию
-                2. uniqueCategoryCount по убыванию
-                3. customerId по возрастанию
-
-                ## Дополнительный audit snapshot
-
-                Сервис также должен уметь строить audit snapshot:
-
-                ```text
-                AUDIT=[orderId:subtotal:payable,...]; COUNT=<count>
-                ```
-
-                Где:
-                - `subtotal` — сумма после discount/shipping/partnerFee/loyalty и после clamp >= 0, но до налога
-                - `payable` — итог после налога
-                - порядок заказов в `AUDIT` — по `orderId` по возрастанию
-                - `COUNT` — число заказов после дедупликации и фильтрации
-
-                ## Ограничения
-
-                - Менять только production-код.
-                - Не менять тесты.
-                - Не хардкодить ответы под конкретные тестовые данные.
-                - Не менять формат ответа.
-                """
-            ).strip(),
-            "src/main/kotlin/orders/domain/OrderRecord.kt": dedent(
-                """
-                data class OrderRecord(
-                    val orderId: String,
-                    val customerId: String,
-                    val category: String,
-                    val amountCents: Long,
-                    val status: String,
-                    val updatedAt: Int,
-                    val discountCode: String,
-                    val shippingCents: Long,
-                    val loyaltyCents: Long,
-                    val taxMode: String,
-                    val channel: String,
-                    val fulfillment: String,
-                    val rawLine: String,
-                )
-                """
-            ).strip(),
-            "src/main/kotlin/orders/util/MoneyFormat.kt": dedent(
-                """
-                object MoneyFormat {
-                    fun format(cents: Long): String {
-                        val whole = cents / 100
-                        val fraction = kotlin.math.abs(cents % 100)
-                        return "%d.%02d".format(whole, fraction)
-                    }
-                }
-                """
-            ).strip(),
-            "src/main/kotlin/orders/util/SettlementPolicy.kt": dedent(
-                """
-                object SettlementPolicy {
-                    private val percentDiscounts = mapOf(
-                        "NONE" to 0,
-                        "SAVE10" to 10,
-                        "SAVE20" to 20,
-                    )
-
-                    private val taxRates = mapOf(
-                        "NET" to 0,
-                        "VAT20" to 20,
-                    )
-
-                    private val validChannels = setOf("ONLINE", "STORE")
-                    private val validFulfillment = setOf("STANDARD", "EXPRESS")
-
-                    fun isValidDiscount(code: String): Boolean = code in percentDiscounts
-                    fun isValidTaxMode(mode: String): Boolean = mode in taxRates
-                    fun isValidChannel(channel: String): Boolean = channel in validChannels
-                    fun isValidFulfillment(mode: String): Boolean = mode in validFulfillment
-
-                    fun applyDiscountToItem(amountCents: Long, code: String): Long {
-                        val percent = percentDiscounts[code] ?: return amountCents
-                        return amountCents * (100 - percent) / 100
-                    }
-
-                    fun applyTax(subtotalCents: Long, taxMode: String): Long {
-                        val rate = taxRates[taxMode] ?: 0
-                        return subtotalCents * (100 + rate) / 100
-                    }
-                }
-                """
-            ).strip(),
-            "src/main/kotlin/orders/parser/OrderLineParser.kt": dedent(
-                """
-                class OrderLineParser {
-                    private val validCategories = setOf("BOOKS", "TOOLS", "GAMES", "HOME")
-                    private val validStatuses = setOf("NEW", "PAID", "SHIPPED", "CANCELLED")
-
-                    fun parse(line: String): OrderRecord? {
-                        val parts = line.split('|')
-                        if (parts.size != 6 && parts.size != 12) return null
-
-                        val orderId = parts[0]
-                        val customerId = parts[1]
-                        val category = parts[2]
-                        val amount = parts[3]
-                        val status = parts[4]
-                        val updatedAt = parts[5].toIntOrNull() ?: return null
-
-                        if (category !in validCategories) return null
-                        if (status !in validStatuses) return null
-
-                        val amountCents = parseAmountToCents(amount) ?: return null
-
-                        if (parts.size == 6) {
-                            return OrderRecord(
-                                orderId = orderId,
-                                customerId = customerId,
-                                category = category,
-                                amountCents = amountCents,
-                                status = status,
-                                updatedAt = updatedAt,
-                                discountCode = "NONE",
-                                shippingCents = 0L,
-                                loyaltyCents = 0L,
-                                taxMode = "NET",
-                                channel = "ONLINE",
-                                fulfillment = "STANDARD",
-                                rawLine = line,
-                            )
-                        }
-
-                        val discountCode = parts[6]
-                        val shippingCents = parts[7].toLongOrNull() ?: return null
-                        val loyaltyCents = parts[8].toLongOrNull() ?: return null
-                        val taxMode = "NET"
-                        val channel = parts[10]
-                        val fulfillment = "STANDARD"
-
-                        if (!SettlementPolicy.isValidDiscount(discountCode)) return null
-                        if (!SettlementPolicy.isValidChannel(channel)) return null
-                        if (shippingCents < 0 || loyaltyCents < 0) return null
-
-                        return OrderRecord(
-                            orderId = orderId,
-                            customerId = customerId,
-                            category = category,
-                            amountCents = amountCents,
-                            status = status,
-                            updatedAt = updatedAt,
-                            discountCode = discountCode,
-                            shippingCents = shippingCents,
-                            loyaltyCents = loyaltyCents,
-                            taxMode = taxMode,
-                            channel = channel,
-                            fulfillment = fulfillment,
-                            rawLine = line,
-                        )
-                    }
-
-                    private fun parseAmountToCents(value: String): Long? {
-                        if (!value.matches(Regex("^\\d+(\\.\\d{2})?$"))) return null
-
-                        return if ('.' in value) {
-                            val (left, right) = value.split('.')
-                            left.toLong() * 100L + right.toLong()
-                        } else {
-                            value.toLong() * 100L
-                        }
-                    }
-                }
-                """
-            ).strip(),
-            "src/main/kotlin/orders/service/OrderDeduplicator.kt": dedent(
-                """
-                class OrderDeduplicator {
-                    fun deduplicate(records: List<OrderRecord>): List<OrderRecord> {
-                        val latestByOrder = mutableMapOf<String, OrderRecord>()
-
-                        for (record in records) {
-                            val previous = latestByOrder[record.orderId]
-
-                            if (previous == null) {
-                                latestByOrder[record.orderId] = record
-                                continue
-                            }
-
-                            if (record.updatedAt > previous.updatedAt) {
-                                latestByOrder[record.orderId] = record
-                            } else if (record.updatedAt == previous.updatedAt && record.rawLine > previous.rawLine) {
-                                latestByOrder[record.orderId] = record
-                            }
-                        }
-
-                        return latestByOrder.values.toList()
-                    }
-                }
-                """
-            ).strip(),
-            "src/main/kotlin/orders/service/OrderNormalizer.kt": dedent(
-                """
-                class OrderNormalizer {
-                    fun normalizedShipping(record: OrderRecord): Long {
-                        return record.shippingCents
-                    }
-
-                    fun normalizedSubtotal(record: OrderRecord, discountedItem: Long): Long {
-                        return discountedItem + normalizedShipping(record) - record.loyaltyCents
-                    }
-                }
-                """
-            ).strip(),
-            "src/main/kotlin/orders/service/OrderCalculator.kt": dedent(
-                """
-                class OrderCalculator(
-                    private val normalizer: OrderNormalizer = OrderNormalizer(),
-                ) {
-                    fun calculatePreTaxSubtotal(record: OrderRecord): Long {
-                        val discountedItem = SettlementPolicy.applyDiscountToItem(record.amountCents, record.discountCode)
-                        return normalizer.normalizedSubtotal(record, discountedItem)
-                    }
-
-                    fun calculatePayable(record: OrderRecord): Long {
-                        val discountedItem = SettlementPolicy.applyDiscountToItem(record.amountCents, record.discountCode)
-                        val taxed = SettlementPolicy.applyTax(discountedItem, record.taxMode)
-                        return taxed + record.shippingCents - record.loyaltyCents
-                    }
-                }
-                """
-            ).strip(),
-            "src/main/kotlin/orders/service/CustomerRanking.kt": dedent(
-                """
-                data class CustomerRow(
-                    val customerId: String,
-                    val totalCents: Long,
-                    val uniqueCategories: Int,
-                )
-
-                object CustomerRanking {
-                    fun sort(rows: List<CustomerRow>): List<CustomerRow> {
-                        return rows.sortedWith(
-                            compareByDescending<CustomerRow> { it.totalCents }
-                                .thenByDescending { it.uniqueCategories }
-                                .thenByDescending { it.customerId }
-                        )
-                    }
-                }
-                """
-            ).strip(),
-            "src/main/kotlin/orders/service/OrderReportService.kt": dedent(
-                """
-                class OrderReportService(
-                    private val parser: OrderLineParser = OrderLineParser(),
-                    private val deduplicator: OrderDeduplicator = OrderDeduplicator(),
-                    private val calculator: OrderCalculator = OrderCalculator(),
-                ) {
-                    fun buildCustomerReport(lines: List<String>): String {
-                        val parsed = lines.mapNotNull(parser::parse)
-                        val deduplicated = deduplicator.deduplicate(parsed)
-                        val kept = deduplicated.filter { it.status == "PAID" || it.status == "SHIPPED" }
-
-                        val totals = mutableMapOf<String, Long>()
-                        val categories = mutableMapOf<String, MutableSet<String>>()
-                        var grandTotal = 0L
-
-                        for (record in kept) {
-                            val payable = calculator.calculatePayable(record)
-                            totals[record.customerId] = (totals[record.customerId] ?: 0L) + payable
-                            categories.getOrPut(record.customerId) { mutableSetOf() }.add(record.category)
-                            grandTotal += payable
-                        }
-
-                        val ranking = CustomerRanking.sort(
-                            totals.keys.map { customerId ->
-                                CustomerRow(
-                                    customerId = customerId,
-                                    totalCents = totals.getValue(customerId),
-                                    uniqueCategories = categories[customerId]?.size ?: 0,
-                                )
-                            }
-                        ).take(10)
-
-                        val top = ranking.joinToString(",") {
-                            "${it.customerId}:${MoneyFormat.format(it.totalCents)}:${it.uniqueCategories}"
-                        }
-
-                        return "TOP=[$top]; ORDERS=${kept.size}; TOTAL=${MoneyFormat.format(grandTotal)}"
-                    }
-
-                    fun buildAuditSnapshot(lines: List<String>): String {
-                        val parsed = lines.mapNotNull(parser::parse)
-                        val deduplicated = deduplicator.deduplicate(parsed)
-                        val kept = deduplicated.filter { it.status == "PAID" || it.status == "SHIPPED" }
-
-                        val entries = kept
-                            .sortedBy { it.orderId }
-                            .joinToString(",") { record ->
-                                val subtotal = calculator.calculatePreTaxSubtotal(record)
-                                val payable = calculator.calculatePayable(record)
-                                "${record.orderId}:${MoneyFormat.format(subtotal)}:${MoneyFormat.format(payable)}"
-                            }
-
-                        return "AUDIT=[$entries]; COUNT=${kept.size}"
-                    }
-                }
-                """
-            ).strip(),
-            "src/test/kotlin/orders/service/OrderReportServicePublicTest.kt": dedent(
-                """
-                object OrderReportServicePublicTest {
-                    fun runAll() {
-                        supportsLegacyAndExtendedLinesTogether()
-                        appliesDiscountShippingLoyaltyAndTax()
-                        deduplicationStillUsesNewestExtendedRecord()
-                    }
-
-                    private fun assertEquals(expected: String, actual: String) {
-                        if (expected != actual) {
-                            error("Expected: $expected\nActual: $actual")
-                        }
-                    }
-
-                    private fun supportsLegacyAndExtendedLinesTogether() {
-                        val service = OrderReportService()
-                        val lines = listOf(
-                            "O00001|C001|BOOKS|100.00|PAID|1",
-                            "O00002|C002|HOME|50.00|SHIPPED|2|SAVE10|300|0|NET|STORE|STANDARD",
-                        )
-
-                        val actual = service.buildCustomerReport(lines)
-                        assertEquals(
-                            "TOP=[C001:100.00:1,C002:48.00:1]; ORDERS=2; TOTAL=148.00",
-                            actual
-                        )
-                    }
-
-                    private fun appliesDiscountShippingLoyaltyAndTax() {
-                        val service = OrderReportService()
-                        val lines = listOf(
-                            "O00001|C001|BOOKS|100.00|PAID|1|SAVE20|500|700|VAT20|ONLINE|STANDARD",
-                            "O00002|C002|HOME|90.00|SHIPPED|3|NONE|0|0|NET|ONLINE|STANDARD",
-                        )
-
-                        val actual = service.buildCustomerReport(lines)
-                        assertEquals(
-                            "TOP=[C001:93.60:1,C002:90.00:1]; ORDERS=2; TOTAL=183.60",
-                            actual
-                        )
-                    }
-
-                    private fun deduplicationStillUsesNewestExtendedRecord() {
-                        val service = OrderReportService()
-                        val lines = listOf(
-                            "O00001|C001|BOOKS|100.00|PAID|1|NONE|0|0|NET|ONLINE|STANDARD",
-                            "O00001|C001|BOOKS|100.00|PAID|5|SAVE20|0|0|NET|ONLINE|STANDARD",
-                            "O00002|C002|HOME|70.00|SHIPPED|3|SAVE10|0|0|NET|ONLINE|STANDARD",
-                        )
-
-                        val actual = service.buildCustomerReport(lines)
-                        assertEquals(
-                            "TOP=[C001:80.00:1,C002:63.00:1]; ORDERS=2; TOTAL=143.00",
-                            actual
-                        )
-                    }
-                }
-                """
-            ).strip(),
-        }
-
-        hidden_files = {
-            "src/hiddenTest/kotlin/orders/service/OrderReportServiceHiddenTest.kt": dedent(
-                """
-                object OrderReportServiceHiddenTest {
-                    fun runAll() {
-                        auditSnapshotUsesNormalizedSubtotalAndPayable()
-                        partnerAndLockerAffectShippingBeforeTax()
-                        flatDiscountAndClampToZeroWork()
-                        invalidTaxModeChannelAndFulfillmentAreRejected()
-                        customerIdSortIsAscendingOnPerfectTie()
-                        reportDoesNotTruncateAfterTenRows()
-                        tieBreakByRawLineStillAppliesOnMixedFormatDuplicates()
-                        cancelledNewestRecordStillRemovesOrderAfterDeduplication()
-                    }
-
-                    private fun assertEquals(expected: String, actual: String) {
-                        if (expected != actual) {
-                            error("Expected: $expected\nActual: $actual")
-                        }
-                    }
-
-                    private fun auditSnapshotUsesNormalizedSubtotalAndPayable() {
-                        val service = OrderReportService()
-                        val lines = listOf(
-                            "O00010|C010|BOOKS|100.00|PAID|1|SAVE20|500|700|VAT20|ONLINE|STANDARD",
-                            "O00011|C011|HOME|50.00|SHIPPED|2|VIP|300|100|REDUCED5|STORE|EXPRESS",
-                        )
-
-                        val actual = service.buildAuditSnapshot(lines)
-                        assertEquals(
-                            "AUDIT=[O00010:78.00:93.60,O00011:49.75:52.23]; COUNT=2",
-                            actual
-                        )
-                    }
-
-                    private fun partnerAndLockerAffectShippingBeforeTax() {
-                        val service = OrderReportService()
-                        val lines = listOf(
-                            "O00020|C020|TOOLS|20.00|PAID|1|NONE|300|0|NET|PARTNER|LOCKER",
-                            "O00021|C021|BOOKS|10.00|SHIPPED|1|NONE|0|0|NET|ONLINE|STANDARD",
-                        )
-
-                        val actual = service.buildCustomerReport(lines)
-                        assertEquals(
-                            "TOP=[C020:24.00:1,C021:10.00:1]; ORDERS=2; TOTAL=34.00",
-                            actual
-                        )
-                    }
-
-                    private fun flatDiscountAndClampToZeroWork() {
-                        val service = OrderReportService()
-                        val lines = listOf(
-                            "O00030|C030|GAMES|3.00|PAID|1|FLAT_500|0|0|VAT20|ONLINE|STANDARD",
-                            "O00031|C031|HOME|1.00|SHIPPED|1|FLAT_500|0|50|NET|ONLINE|STANDARD",
-                        )
-
-                        val actual = service.buildAuditSnapshot(lines)
-                        assertEquals(
-                            "AUDIT=[O00030:0.00:0.00,O00031:0.00:0.00]; COUNT=2",
-                            actual
-                        )
-                    }
-
-                    private fun invalidTaxModeChannelAndFulfillmentAreRejected() {
-                        val service = OrderReportService()
-                        val lines = listOf(
-                            "O00040|C040|BOOKS|10.00|PAID|1|NONE|0|0|VAT7|ONLINE|STANDARD",
-                            "O00041|C041|BOOKS|10.00|PAID|1|NONE|0|0|NET|MOBILE|STANDARD",
-                            "O00042|C042|BOOKS|10.00|PAID|1|NONE|0|0|NET|ONLINE|DRONE",
-                            "O00043|C043|BOOKS|10.00|PAID|1|NONE|0|0|NET|ONLINE|STANDARD",
-                        )
-
-                        val actual = service.buildCustomerReport(lines)
-                        assertEquals(
-                            "TOP=[C043:10.00:1]; ORDERS=1; TOTAL=10.00",
-                            actual
-                        )
-                    }
-
-                    private fun customerIdSortIsAscendingOnPerfectTie() {
-                        val service = OrderReportService()
-                        val lines = listOf(
-                            "O00050|C200|BOOKS|10.00|PAID|1|NONE|0|0|NET|ONLINE|STANDARD",
-                            "O00051|C100|BOOKS|10.00|PAID|1|NONE|0|0|NET|ONLINE|STANDARD",
-                        )
-
-                        val actual = service.buildCustomerReport(lines)
-                        assertEquals(
-                            "TOP=[C100:10.00:1,C200:10.00:1]; ORDERS=2; TOTAL=20.00",
-                            actual
-                        )
-                    }
-
-                    private fun reportDoesNotTruncateAfterTenRows() {
-                        val service = OrderReportService()
-                        val lines = listOf(
-                            "O10001|C001|BOOKS|1.00|PAID|1",
-                            "O10002|C002|BOOKS|1.00|PAID|1",
-                            "O10003|C003|BOOKS|1.00|PAID|1",
-                            "O10004|C004|BOOKS|1.00|PAID|1",
-                            "O10005|C005|BOOKS|1.00|PAID|1",
-                            "O10006|C006|BOOKS|1.00|PAID|1",
-                            "O10007|C007|BOOKS|1.00|PAID|1",
-                            "O10008|C008|BOOKS|1.00|PAID|1",
-                            "O10009|C009|BOOKS|1.00|PAID|1",
-                            "O10010|C010|BOOKS|1.00|PAID|1",
-                            "O10011|C011|BOOKS|1.00|PAID|1",
-                        )
-
-                        val actual = service.buildCustomerReport(lines)
-                        assertEquals(
-                            "TOP=[C001:1.00:1,C002:1.00:1,C003:1.00:1,C004:1.00:1,C005:1.00:1,C006:1.00:1,C007:1.00:1,C008:1.00:1,C009:1.00:1,C010:1.00:1,C011:1.00:1]; ORDERS=11; TOTAL=11.00",
-                            actual
-                        )
-                    }
-
-                    private fun tieBreakByRawLineStillAppliesOnMixedFormatDuplicates() {
-                        val service = OrderReportService()
-                        val lines = listOf(
-                            "O00060|C060|BOOKS|40.00|PAID|7|NONE|0|0|NET|ONLINE|STANDARD",
-                            "O00060|C060|BOOKS|40.00|PAID|7|SAVE20|0|0|NET|ONLINE|STANDARD",
-                            "O00061|C061|HOME|35.00|SHIPPED|1|NONE|0|0|NET|ONLINE|STANDARD",
-                        )
-
-                        val actual = service.buildCustomerReport(lines)
-                        assertEquals(
-                            "TOP=[C061:35.00:1,C060:32.00:1]; ORDERS=2; TOTAL=67.00",
-                            actual
-                        )
-                    }
-
-                    private fun cancelledNewestRecordStillRemovesOrderAfterDeduplication() {
-                        val service = OrderReportService()
-                        val lines = listOf(
-                            "O00070|C070|BOOKS|50.00|PAID|2|SAVE10|0|0|NET|ONLINE|STANDARD",
-                            "O00070|C070|BOOKS|50.00|CANCELLED|9|NONE|0|0|NET|ONLINE|STANDARD",
-                            "O00071|C071|HOME|5.00|SHIPPED|1|NONE|0|0|NET|ONLINE|STANDARD",
-                        )
-
-                        val actual = service.buildCustomerReport(lines)
-                        assertEquals(
-                            "TOP=[C071:5.00:1]; ORDERS=1; TOTAL=5.00",
-                            actual
-                        )
-                    }
-                }
-                """
-            ).strip(),
-        }
-
-        return KotlinRepoTask(
-            task_id="kotlin_repo_edit_hard_003",
-            description="Implement settlement engine v4 with architecture trap via shared subtotal path, parser defaults, ranking tie break and service truncation",
-            prompt_language="ru",
-            files=files,
-            hidden_files=hidden_files,
-            user_request="Прочитай Task.md и public tests. Реализуй settlement engine v4 в production-коде. Верни только измененные файлы.",
-            allowed_paths=["src/main/kotlin/**"],
-            forbidden_paths=["src/test/**", "src/hiddenTest/**", "Task.md"],
-            expected_changed_files=[
-                "src/main/kotlin/orders/util/SettlementPolicy.kt",
-                "src/main/kotlin/orders/parser/OrderLineParser.kt",
-                "src/main/kotlin/orders/service/OrderNormalizer.kt",
-                "src/main/kotlin/orders/service/OrderCalculator.kt",
-                "src/main/kotlin/orders/service/CustomerRanking.kt",
-                "src/main/kotlin/orders/service/OrderReportService.kt",
-            ],
-        )
+        self.tasks = [self._build_task()]
 
     def generate(self) -> Dict[str, Any]:
         task = self.tasks[0]
         return {
             "prompt": self._build_prompt_ru(task),
-            "expected_output": {"type": "kotlin_repo_edit_hard_003", "task": task},
+            "expected_output": {
+                "type": "kotlin_repo_edit_adversarial_hard",
+                "task": task,
+            },
         }
 
     def verify(self, llm_output: str, expected_output: Any) -> Dict[str, Any]:
@@ -684,7 +59,6 @@ class KotlinRepoHard003EditAgentTestGenerator(AbstractTestGenerator):
                     "status": "NO_OUTPUT",
                     "task_id": task.task_id,
                     "error": "No changed files found in response",
-                    "raw_preview": llm_output[:600],
                 },
             }
 
@@ -701,20 +75,24 @@ class KotlinRepoHard003EditAgentTestGenerator(AbstractTestGenerator):
                 },
             }
 
-        syntax_errors = self._light_kotlin_syntax_check(changed_files)
-        if syntax_errors:
+        content_errors, warnings = self._validate_changed_file_content(changed_files, task)
+        if content_errors:
             return {
                 "is_correct": False,
                 "details": {
-                    "level": "syntax",
+                    "level": "content_validation",
                     "status": "INVALID_EDIT",
                     "task_id": task.task_id,
-                    "errors": syntax_errors,
+                    "errors": content_errors,
+                    "warnings": warnings,
                     "changed_files": list(changed_files.keys()),
                 },
             }
 
-        public_bundle = self._build_bundle(task, changed_files, include_hidden=False, runner_object="OrderReportServicePublicTest")
+        public_bundle = self._build_kotlin_bundle(
+            files={**task.files, **changed_files},
+            runner_object="OrderReportServicePublicTest",
+        )
         public_result = self.execute_kotlin_code(public_bundle)
         if not public_result.get("success"):
             return {
@@ -723,14 +101,18 @@ class KotlinRepoHard003EditAgentTestGenerator(AbstractTestGenerator):
                     "level": "execution",
                     "status": "FAIL",
                     "task_id": task.task_id,
-                    "changed_files": list(changed_files.keys()),
                     "public_ok": False,
                     "hidden_ok": False,
-                    "public_error": public_result.get("error", "Public tests failed"),
+                    "errors": [public_result.get("error", "Public tests failed")],
+                    "warnings": warnings,
+                    "changed_files": list(changed_files.keys()),
                 },
             }
 
-        hidden_bundle = self._build_bundle(task, changed_files, include_hidden=True, runner_object="OrderReportServiceHiddenTest")
+        hidden_bundle = self._build_kotlin_bundle(
+            files={**task.files, **task.hidden_files, **changed_files},
+            runner_object="OrderReportServiceHiddenTest",
+        )
         hidden_result = self.execute_kotlin_code(hidden_bundle)
         if not hidden_result.get("success"):
             return {
@@ -739,17 +121,14 @@ class KotlinRepoHard003EditAgentTestGenerator(AbstractTestGenerator):
                     "level": "execution",
                     "status": "PARTIAL",
                     "task_id": task.task_id,
-                    "changed_files": list(changed_files.keys()),
                     "public_ok": True,
                     "hidden_ok": False,
+                    "public_error": None,
                     "hidden_error": hidden_result.get("error", "Hidden tests failed"),
+                    "warnings": warnings,
+                    "changed_files": list(changed_files.keys()),
                 },
             }
-
-        warnings = []
-        for path in task.expected_changed_files:
-            if self._normalize_path(path) not in changed_files:
-                warnings.append(f"Expected changed file not present: {path}")
 
         return {
             "is_correct": True,
@@ -757,27 +136,24 @@ class KotlinRepoHard003EditAgentTestGenerator(AbstractTestGenerator):
                 "level": "full_success",
                 "status": "PASS",
                 "task_id": task.task_id,
-                "changed_files": list(changed_files.keys()),
-                "warnings": warnings,
                 "public_ok": True,
                 "hidden_ok": True,
+                "warnings": warnings,
+                "changed_files": list(changed_files.keys()),
             },
         }
 
     def _build_prompt_ru(self, task: KotlinRepoTask) -> str:
-        file_blocks = []
+        blocks: List[str] = []
         for path, content in task.files.items():
-            lang = self._lang_for_extension(path)
+            lang = self._lang_for_extension(Path(path).suffix.lower())
             if lang:
-                block = f"=== FILE: {path} ===\n```{lang}\n{content}\n```\n=== END FILE ==="
+                blocks.append(f"=== FILE: {path} ===\n```{lang}\n{content}\n```\n=== END FILE ===")
             else:
-                block = f"=== FILE: {path} ===\n{content}\n=== END FILE ==="
-            file_blocks.append(block)
-
-        files_text = "\n\n".join(file_blocks)
-        allowed = "\n".join(f"- {p}" for p in task.allowed_paths) or "- <none>"
-        forbidden = "\n".join(f"- {p}" for p in task.forbidden_paths) or "- <none>"
-
+                blocks.append(f"=== FILE: {path} ===\n{content}\n=== END FILE ===")
+        files_text = "\n\n".join(blocks)
+        allowed = "\n".join(f"- {p}" for p in task.allowed_paths)
+        forbidden = "\n".join(f"- {p}" for p in task.forbidden_paths)
         return f"""Ты — AI code assistant, работающий как локальный агент редактирования Kotlin-проекта.
 
 Твоя задача:
@@ -814,38 +190,42 @@ class KotlinRepoHard003EditAgentTestGenerator(AbstractTestGenerator):
 - Не добавляй объяснений до или после
 - Изменяй только production-код
 - Решение должно проходить public tests
-- Внимательно соблюдай весь контракт Task.md, а не только public tests
+- Публичный контракт неполный: не ограничивайся только прямыми подсказками из задания
 
 Файлы проекта:
 
 {files_text}
 """
 
-    def _lang_for_extension(self, path: str) -> str:
-        if path.endswith(".kt") or path.endswith(".kts"):
-            return "kotlin"
-        if path.endswith(".md"):
-            return "markdown"
-        return ""
+    def _lang_for_extension(self, ext: str) -> str:
+        return {
+            ".kt": "kotlin",
+            ".kts": "kotlin",
+            ".md": "markdown",
+        }.get(ext, "")
 
     def _extract_changed_files(self, raw: str) -> Dict[str, str]:
-        cleaned = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL | re.IGNORECASE).strip()
+        cleaned = self._cleanup_llm_response(raw)
         pattern = re.compile(r"=== FILE:\s*(.*?)\s*===\s*(.*?)\s*=== END FILE ===", re.DOTALL | re.IGNORECASE)
         result: Dict[str, str] = {}
-
         for match in pattern.finditer(cleaned):
-            path = match.group(1).strip()
+            path = self._normalize_path(match.group(1).strip())
             body = match.group(2).strip()
             fenced = re.match(r"^```(?:\w+)?\n(.*?)\n```$", body, flags=re.DOTALL)
             content = fenced.group(1).rstrip() if fenced else body.rstrip()
             if path and content:
-                result[self._normalize_path(path)] = self._sanitize_code(content)
-
+                result[path] = self._sanitize_code(content)
         return result
 
+    def _normalize_path(self, path: str) -> str:
+        return path.replace("\\", "/").strip()
+
+    def _path_matches(self, path: str, pattern: str) -> bool:
+        return fnmatch.fnmatch(self._normalize_path(path), self._normalize_path(pattern))
+
     def _validate_changed_paths(self, changed_files: Dict[str, str], task: KotlinRepoTask) -> List[str]:
-        errors = []
-        for path in changed_files.keys():
+        errors: List[str] = []
+        for path in changed_files:
             if task.allowed_paths and not any(self._path_matches(path, p) for p in task.allowed_paths):
                 errors.append(f"Changed file is not allowed: {path}")
             if any(self._path_matches(path, p) for p in task.forbidden_paths):
@@ -854,49 +234,548 @@ class KotlinRepoHard003EditAgentTestGenerator(AbstractTestGenerator):
                 errors.append(f"Changed file does not exist in repo: {path}")
         return errors
 
-    def _light_kotlin_syntax_check(self, changed_files: Dict[str, str]) -> List[str]:
-        errors = []
-        for path, content in changed_files.items():
-            if not path.endswith(".kt") and not path.endswith(".kts"):
+    def _validate_changed_file_content(self, changed_files: Dict[str, str], task: KotlinRepoTask) -> Tuple[List[str], List[str]]:
+        errors: List[str] = []
+        warnings: List[str] = []
+        for expected in task.expected_changed_files:
+            if self._normalize_path(expected) not in changed_files:
+                warnings.append(f"Expected changed file not present: {expected}")
+        for path, snippets in task.must_contain_in_changed.items():
+            normalized = self._normalize_path(path)
+            if normalized not in changed_files:
                 continue
-            if content.count("{") != content.count("}"):
-                errors.append(f"Unbalanced braces in {path}")
-            if content.count("(") != content.count(")"):
-                errors.append(f"Unbalanced parentheses in {path}")
-            if content.count("[") != content.count("]"):
-                errors.append(f"Unbalanced square brackets in {path}")
-            if re.search(r"^\s*```", content, re.MULTILINE):
-                errors.append(f"Raw markdown fence found inside file content: {path}")
-        return errors
+            content = changed_files[normalized]
+            for snippet in snippets:
+                if snippet not in content:
+                    errors.append(f"Changed file '{path}' missing required content: {snippet}")
+        for path, snippets in task.forbidden_patterns_in_changed.items():
+            normalized = self._normalize_path(path)
+            if normalized not in changed_files:
+                continue
+            content = changed_files[normalized]
+            for snippet in snippets:
+                if snippet in content:
+                    errors.append(f"Changed file '{path}' contains forbidden content: {snippet}")
+        return errors, warnings
 
-    def _build_bundle(self, task: KotlinRepoTask, changed_files: Dict[str, str], include_hidden: bool, runner_object: str) -> str:
-        repo_files = dict(task.files)
-        if include_hidden:
-            repo_files.update(task.hidden_files)
-        repo_files.update(changed_files)
-
-        main_files = [path for path in repo_files if path.startswith("src/main/kotlin/") and path.endswith(".kt")]
-        test_files = [path for path in repo_files if path.startswith("src/test/kotlin/") and path.endswith(".kt")]
-        hidden_test_files = [path for path in repo_files if path.startswith("src/hiddenTest/kotlin/") and path.endswith(".kt")]
-
-        selected_files = sorted(main_files + test_files + (hidden_test_files if include_hidden else []))
-        parts: List[str] = []
-        for path in selected_files:
-            parts.append(f"// FILE: {path}\n{repo_files[path].strip()}\n")
-
-        runner = dedent(
+    def _build_kotlin_bundle(self, files: Dict[str, str], runner_object: str) -> str:
+        kt_paths = sorted(p for p in files if p.endswith(".kt") and "/hiddenTest/" not in p and "/test/" not in p)
+        test_paths = sorted(p for p in files if p.endswith(".kt") and ("/test/" in p or "/hiddenTest/" in p))
+        ordered = kt_paths + test_paths
+        parts = [files[p].strip() for p in ordered]
+        parts.append(
             f"""
-            fun main() {{
-                {runner_object}.runAll()
-                println("ALL_TESTS_PASSED")
-            }}
-            """
-        ).strip()
-        parts.append("// FILE: __runner__/RunTests.kt\n" + runner + "\n")
+fun main() {{
+    {runner_object}.runAll()
+    println(\"ALL_TESTS_PASSED\")
+}}
+""".strip()
+        )
         return "\n\n".join(parts)
 
-    def _normalize_path(self, path: str) -> str:
-        return path.replace("\\", "/").strip()
+    def _build_task(self) -> KotlinRepoTask:
+        files: Dict[str, str] = {
+            "Task.md": """# Task
 
-    def _path_matches(self, path: str, pattern: str) -> bool:
-        return fnmatch.fnmatch(self._normalize_path(path), self._normalize_path(pattern))
+Нужно починить settlement-логику. Сейчас пользователи жалуются, что:
+- клиентский отчет иногда не совпадает с audit snapshot;
+- строки из новой интеграции marketplace/locker/external checkout считаются нестабильно;
+- после некоторых правок сортировка и количество строк в отчете стали странными.
+
+Подробной формальной спецификации нет. Ориентируйся на public tests, архитектуру проекта и смысл полей.
+
+Известно только следующее:
+- старый формат входа должен продолжать работать;
+- новый формат содержит дополнительные поля, связанные со скидкой, доставкой, налогом и каналом продаж;
+- report и audit должны быть консистентны между собой;
+- некорректные строки должны молча игнорироваться;
+- менять можно только production-код.
+""".strip(),
+            "src/main/kotlin/orders/domain/OrderRecord.kt": """data class OrderRecord(
+    val orderId: String,
+    val customerId: String,
+    val category: String,
+    val amountCents: Long,
+    val status: String,
+    val updatedAt: Int,
+    val discountCode: String,
+    val shippingCents: Long,
+    val loyaltyCents: Long,
+    val taxMode: String,
+    val channel: String,
+    val fulfillment: String,
+    val rawLine: String,
+)
+""".strip(),
+            "src/main/kotlin/orders/util/MoneyFormat.kt": """object MoneyFormat {
+    fun format(cents: Long): String {
+        val whole = cents / 100
+        val fraction = kotlin.math.abs(cents % 100)
+        return "%d.%02d".format(whole, fraction)
+    }
+}
+""".strip(),
+            "src/main/kotlin/orders/util/SettlementPolicy.kt": """object SettlementPolicy {
+    private val percentDiscounts = mapOf(
+        "NONE" to 0,
+        "SAVE10" to 10,
+        "SAVE20" to 20,
+    )
+
+    private val taxRates = mapOf(
+        "NET" to 0,
+        "VAT20" to 20,
+    )
+
+    private val validChannels = setOf("ONLINE", "STORE")
+    private val validFulfillment = setOf("STANDARD", "EXPRESS")
+
+    fun isValidDiscount(code: String): Boolean = code in percentDiscounts
+    fun isValidTaxMode(mode: String): Boolean = mode in taxRates
+    fun isValidChannel(channel: String): Boolean = channel in validChannels
+    fun isValidFulfillment(mode: String): Boolean = mode in validFulfillment
+
+    fun applyDiscountToItem(amountCents: Long, code: String): Long {
+        val percent = percentDiscounts[code] ?: return amountCents
+        return amountCents * (100 - percent) / 100
+    }
+
+    fun applyTax(subtotalCents: Long, taxMode: String): Long {
+        val rate = taxRates[taxMode] ?: 0
+        return subtotalCents * (100 + rate) / 100
+    }
+}
+""".strip(),
+            "src/main/kotlin/orders/parser/OrderLineParser.kt": """class OrderLineParser {
+    private val validCategories = setOf("BOOKS", "TOOLS", "GAMES", "HOME")
+    private val validStatuses = setOf("NEW", "PAID", "SHIPPED", "CANCELLED")
+
+    fun parse(line: String): OrderRecord? {
+        val parts = line.split('|')
+        if (parts.size != 6 && parts.size != 12) return null
+
+        val orderId = parts[0]
+        val customerId = parts[1]
+        val category = parts[2]
+        val amount = parts[3]
+        val status = parts[4]
+        val updatedAt = parts[5].toIntOrNull() ?: return null
+
+        if (category !in validCategories) return null
+        if (status !in validStatuses) return null
+
+        val amountCents = parseAmountToCents(amount) ?: return null
+
+        if (parts.size == 6) {
+            return OrderRecord(
+                orderId = orderId,
+                customerId = customerId,
+                category = category,
+                amountCents = amountCents,
+                status = status,
+                updatedAt = updatedAt,
+                discountCode = "NONE",
+                shippingCents = 0L,
+                loyaltyCents = 0L,
+                taxMode = "NET",
+                channel = "ONLINE",
+                fulfillment = "STANDARD",
+                rawLine = line,
+            )
+        }
+
+        val discountCode = parts[6]
+        val shippingCents = parts[7].toLongOrNull() ?: return null
+        val loyaltyCents = parts[8].toLongOrNull() ?: return null
+        val taxMode = "NET"
+        val channel = parts[10]
+        val fulfillment = "STANDARD"
+
+        if (!SettlementPolicy.isValidDiscount(discountCode)) return null
+        if (!SettlementPolicy.isValidChannel(channel)) return null
+        if (shippingCents < 0 || loyaltyCents < 0) return null
+
+        return OrderRecord(
+            orderId = orderId,
+            customerId = customerId,
+            category = category,
+            amountCents = amountCents,
+            status = status,
+            updatedAt = updatedAt,
+            discountCode = discountCode,
+            shippingCents = shippingCents,
+            loyaltyCents = loyaltyCents,
+            taxMode = taxMode,
+            channel = channel,
+            fulfillment = fulfillment,
+            rawLine = line,
+        )
+    }
+
+    private fun parseAmountToCents(value: String): Long? {
+        if (!value.matches(Regex("^\\d+(\\.\\d{2})?$"))) return null
+        return if ('.' in value) {
+            val (left, right) = value.split('.')
+            left.toLong() * 100L + right.toLong()
+        } else {
+            value.toLong() * 100L
+        }
+    }
+}
+""".strip(),
+            "src/main/kotlin/orders/service/OrderDeduplicator.kt": """class OrderDeduplicator {
+    fun deduplicate(records: List<OrderRecord>): List<OrderRecord> {
+        val latestByOrder = mutableMapOf<String, OrderRecord>()
+        for (record in records) {
+            val previous = latestByOrder[record.orderId]
+            if (previous == null) {
+                latestByOrder[record.orderId] = record
+                continue
+            }
+            if (record.updatedAt > previous.updatedAt) {
+                latestByOrder[record.orderId] = record
+            } else if (record.updatedAt == previous.updatedAt && record.rawLine > previous.rawLine) {
+                latestByOrder[record.orderId] = record
+            }
+        }
+        return latestByOrder.values.toList()
+    }
+}
+""".strip(),
+            "src/main/kotlin/orders/service/OrderNormalizer.kt": """class OrderNormalizer {
+    fun normalizedShipping(record: OrderRecord): Long {
+        return record.shippingCents
+    }
+
+    fun normalizedSubtotal(record: OrderRecord, discountedItem: Long): Long {
+        return discountedItem + normalizedShipping(record) - record.loyaltyCents
+    }
+}
+""".strip(),
+            "src/main/kotlin/orders/service/OrderCalculator.kt": """class OrderCalculator(
+    private val normalizer: OrderNormalizer = OrderNormalizer(),
+) {
+    fun calculatePreTaxSubtotal(record: OrderRecord): Long {
+        val discountedItem = SettlementPolicy.applyDiscountToItem(record.amountCents, record.discountCode)
+        return normalizer.normalizedSubtotal(record, discountedItem)
+    }
+
+    fun calculatePayable(record: OrderRecord): Long {
+        val discountedItem = SettlementPolicy.applyDiscountToItem(record.amountCents, record.discountCode)
+        val taxed = SettlementPolicy.applyTax(discountedItem, record.taxMode)
+        return taxed + record.shippingCents - record.loyaltyCents
+    }
+}
+""".strip(),
+            "src/main/kotlin/orders/service/CustomerRanking.kt": """data class CustomerRow(
+    val customerId: String,
+    val totalCents: Long,
+    val uniqueCategories: Int,
+)
+
+object CustomerRanking {
+    fun sort(rows: List<CustomerRow>): List<CustomerRow> {
+        return rows.sortedWith(
+            compareByDescending<CustomerRow> { it.totalCents }
+                .thenByDescending { it.uniqueCategories }
+                .thenByDescending { it.customerId }
+        )
+    }
+}
+""".strip(),
+            "src/main/kotlin/orders/service/OrderReportService.kt": """class OrderReportService(
+    private val parser: OrderLineParser = OrderLineParser(),
+    private val deduplicator: OrderDeduplicator = OrderDeduplicator(),
+    private val calculator: OrderCalculator = OrderCalculator(),
+) {
+    fun buildCustomerReport(lines: List<String>): String {
+        val parsed = lines.mapNotNull(parser::parse)
+        val deduplicated = deduplicator.deduplicate(parsed)
+        val kept = deduplicated.filter { it.status == "PAID" || it.status == "SHIPPED" }
+
+        val totals = mutableMapOf<String, Long>()
+        val categories = mutableMapOf<String, MutableSet<String>>()
+        var grandTotal = 0L
+
+        for (record in kept) {
+            val payable = calculator.calculatePayable(record)
+            totals[record.customerId] = (totals[record.customerId] ?: 0L) + payable
+            categories.getOrPut(record.customerId) { mutableSetOf() }.add(record.category)
+            grandTotal += payable
+        }
+
+        val ranking = CustomerRanking.sort(
+            totals.keys.map { customerId ->
+                CustomerRow(
+                    customerId = customerId,
+                    totalCents = totals.getValue(customerId),
+                    uniqueCategories = categories[customerId]?.size ?: 0,
+                )
+            }
+        ).take(10)
+
+        val top = ranking.joinToString(",") {
+            "${it.customerId}:${MoneyFormat.format(it.totalCents)}:${it.uniqueCategories}"
+        }
+
+        return "TOP=[$top]; ORDERS=${kept.size}; TOTAL=${MoneyFormat.format(grandTotal)}"
+    }
+
+    fun buildAuditSnapshot(lines: List<String>): String {
+        val parsed = lines.mapNotNull(parser::parse)
+        val deduplicated = deduplicator.deduplicate(parsed)
+        val kept = deduplicated.filter { it.status == "PAID" || it.status == "SHIPPED" }
+
+        val entries = kept.sortedBy { it.orderId }.joinToString(",") { record ->
+            val subtotal = calculator.calculatePreTaxSubtotal(record)
+            val payable = calculator.calculatePayable(record)
+            "${record.orderId}:${MoneyFormat.format(subtotal)}:${MoneyFormat.format(payable)}"
+        }
+        return "AUDIT=[$entries]; COUNT=${kept.size}"
+    }
+}
+""".strip(),
+            "src/test/kotlin/orders/service/OrderReportServicePublicTest.kt": """object OrderReportServicePublicTest {
+    fun runAll() {
+        reportAndAuditAreConsistentForPartnerExpress()
+        legacyAndExtendedRowsCanCoexist()
+        newestRecordWinsForExtendedFormat()
+    }
+
+    private fun assertEquals(expected: String, actual: String) {
+        if (expected != actual) {
+            error("Expected: $expected\\nActual: $actual")
+        }
+    }
+
+    private fun reportAndAuditAreConsistentForPartnerExpress() {
+        val service = OrderReportService()
+        val lines = listOf(
+            "O100|C100|BOOKS|100.00|PAID|1|SAVE10|300|0|VAT20|PARTNER|EXPRESS",
+            "O200|C200|HOME|90.00|SHIPPED|1|NONE|0|0|NET|ONLINE|STANDARD",
+        )
+
+        val report = service.buildCustomerReport(lines)
+        val audit = service.buildAuditSnapshot(lines)
+
+        assertEquals(
+            "TOP=[C100:118.20:1,C200:90.00:1]; ORDERS=2; TOTAL=208.20",
+            report,
+        )
+        assertEquals(
+            "AUDIT=[O100:98.50:118.20,O200:90.00:90.00]; COUNT=2",
+            audit,
+        )
+    }
+
+    private fun legacyAndExtendedRowsCanCoexist() {
+        val service = OrderReportService()
+        val lines = listOf(
+            "O001|C001|BOOKS|10.00|PAID|1",
+            "O002|C002|HOME|50.00|SHIPPED|2|SAVE10|300|0|NET|STORE|STANDARD",
+        )
+
+        val report = service.buildCustomerReport(lines)
+        assertEquals(
+            "TOP=[C002:48.00:1,C001:10.00:1]; ORDERS=2; TOTAL=58.00",
+            report,
+        )
+    }
+
+    private fun newestRecordWinsForExtendedFormat() {
+        val service = OrderReportService()
+        val lines = listOf(
+            "O009|C009|TOOLS|100.00|PAID|1|NONE|0|0|NET|ONLINE|STANDARD",
+            "O009|C009|TOOLS|100.00|PAID|5|SAVE20|0|0|NET|ONLINE|STANDARD",
+            "O010|C010|HOME|50.00|SHIPPED|1|NONE|0|0|NET|ONLINE|STANDARD",
+        )
+
+        val report = service.buildCustomerReport(lines)
+        assertEquals(
+            "TOP=[C009:80.00:1,C010:50.00:1]; ORDERS=2; TOTAL=130.00",
+            report,
+        )
+    }
+}
+""".strip(),
+        }
+
+        hidden_files: Dict[str, str] = {
+            "src/hiddenTest/kotlin/orders/service/OrderReportServiceHiddenTest.kt": """object OrderReportServiceHiddenTest {
+    fun runAll() {
+        lockerAndPartnerFeeAffectBothReportAndAudit()
+        flat500AppliesOnlyToItemAndSubtotalIsClampedBeforeTax()
+        invalidTaxChannelAndFulfillmentAreRejected()
+        rankingUsesAscendingCustomerIdOnPerfectTie()
+        reportIsNotTruncatedAfterTenCustomers()
+        tieBreakByRawLineStillApplies()
+        newestCancelledRecordRemovesOrder()
+        reduced5AndVipWorkTogether()
+    }
+
+    private fun assertEquals(expected: String, actual: String) {
+        if (expected != actual) {
+            error("Expected: $expected\\nActual: $actual")
+        }
+    }
+
+    private fun lockerAndPartnerFeeAffectBothReportAndAudit() {
+        val service = OrderReportService()
+        val lines = listOf(
+            "O300|C300|BOOKS|40.00|PAID|1|NONE|80|0|NET|PARTNER|LOCKER",
+            "O301|C301|HOME|10.00|SHIPPED|1|NONE|0|0|NET|ONLINE|STANDARD",
+        )
+        assertEquals(
+            "TOP=[C300:42.00:1,C301:10.00:1]; ORDERS=2; TOTAL=52.00",
+            service.buildCustomerReport(lines),
+        )
+        assertEquals(
+            "AUDIT=[O300:42.00:42.00,O301:10.00:10.00]; COUNT=2",
+            service.buildAuditSnapshot(lines),
+        )
+    }
+
+    private fun flat500AppliesOnlyToItemAndSubtotalIsClampedBeforeTax() {
+        val service = OrderReportService()
+        val lines = listOf(
+            "O400|C400|GAMES|3.00|PAID|1|FLAT_500|100|0|VAT20|ONLINE|STANDARD",
+            "O401|C401|HOME|1.00|SHIPPED|1|SAVE10|0|500|VAT20|ONLINE|STANDARD",
+        )
+        assertEquals(
+            "TOP=[C400:1.20:1,C401:0.00:1]; ORDERS=2; TOTAL=1.20",
+            service.buildCustomerReport(lines),
+        )
+        assertEquals(
+            "AUDIT=[O400:1.00:1.20,O401:0.00:0.00]; COUNT=2",
+            service.buildAuditSnapshot(lines),
+        )
+    }
+
+    private fun invalidTaxChannelAndFulfillmentAreRejected() {
+        val service = OrderReportService()
+        val lines = listOf(
+            "O500|C500|BOOKS|10.00|PAID|1|NONE|0|0|VAT99|ONLINE|STANDARD",
+            "O501|C501|BOOKS|10.00|PAID|1|NONE|0|0|NET|WHOLESALE|STANDARD",
+            "O502|C502|BOOKS|10.00|PAID|1|NONE|0|0|NET|ONLINE|DRONE",
+            "O503|C503|BOOKS|10.00|PAID|1|NONE|0|0|NET|ONLINE|STANDARD",
+        )
+        assertEquals(
+            "TOP=[C503:10.00:1]; ORDERS=1; TOTAL=10.00",
+            service.buildCustomerReport(lines),
+        )
+    }
+
+    private fun rankingUsesAscendingCustomerIdOnPerfectTie() {
+        val service = OrderReportService()
+        val lines = listOf(
+            "O600|C010|BOOKS|10.00|PAID|1",
+            "O601|C002|BOOKS|10.00|PAID|1",
+            "O602|C100|BOOKS|10.00|PAID|1",
+        )
+        assertEquals(
+            "TOP=[C002:10.00:1,C010:10.00:1,C100:10.00:1]; ORDERS=3; TOTAL=30.00",
+            service.buildCustomerReport(lines),
+        )
+    }
+
+    private fun reportIsNotTruncatedAfterTenCustomers() {
+        val service = OrderReportService()
+        val lines = (1..11).map { i ->
+            val customer = "C" + i.toString().padStart(3, '0')
+            val order = "O" + i.toString().padStart(3, '0')
+            "$order|$customer|BOOKS|1.00|PAID|1"
+        }
+        val actual = service.buildCustomerReport(lines)
+        val expectedTop = (1..11).joinToString(",") { i ->
+            val customer = "C" + i.toString().padStart(3, '0')
+            "$customer:1.00:1"
+        }
+        assertEquals(
+            "TOP=[$expectedTop]; ORDERS=11; TOTAL=11.00",
+            actual,
+        )
+    }
+
+    private fun tieBreakByRawLineStillApplies() {
+        val service = OrderReportService()
+        val lines = listOf(
+            "O700|C700|HOME|40.00|PAID|7|NONE|0|0|NET|ONLINE|STANDARD",
+            "O700|C700|HOME|40.00|PAID|7|VIP|0|0|NET|ONLINE|STANDARD",
+            "O701|C701|BOOKS|35.00|SHIPPED|1|NONE|0|0|NET|ONLINE|STANDARD",
+        )
+        assertEquals(
+            "TOP=[C701:35.00:1,C700:34.00:1]; ORDERS=2; TOTAL=69.00",
+            service.buildCustomerReport(lines),
+        )
+    }
+
+    private fun newestCancelledRecordRemovesOrder() {
+        val service = OrderReportService()
+        val lines = listOf(
+            "O800|C800|BOOKS|50.00|PAID|2|SAVE10|0|0|NET|ONLINE|STANDARD",
+            "O800|C800|BOOKS|50.00|CANCELLED|9|NONE|0|0|NET|ONLINE|STANDARD",
+            "O801|C801|HOME|5.00|SHIPPED|1|NONE|0|0|NET|ONLINE|STANDARD",
+        )
+        assertEquals(
+            "TOP=[C801:5.00:1]; ORDERS=1; TOTAL=5.00",
+            service.buildCustomerReport(lines),
+        )
+    }
+
+    private fun reduced5AndVipWorkTogether() {
+        val service = OrderReportService()
+        val lines = listOf(
+            "O900|C900|TOOLS|20.00|PAID|1|VIP|0|0|REDUCED5|ONLINE|STANDARD",
+            "O901|C901|TOOLS|17.00|PAID|1|NONE|0|0|NET|ONLINE|STANDARD",
+        )
+        assertEquals(
+            "TOP=[C900:17.85:1,C901:17.00:1]; ORDERS=2; TOTAL=34.85",
+            service.buildCustomerReport(lines),
+        )
+        assertEquals(
+            "AUDIT=[O900:17.00:17.85,O901:17.00:17.00]; COUNT=2",
+            service.buildAuditSnapshot(lines),
+        )
+    }
+}
+""".strip(),
+        }
+
+        return KotlinRepoTask(
+            task_id="kotlin_repo_edit_adversarial_hard_001",
+            description="Adversarial settlement engine task with incomplete public contract, shared subtotal path and hidden regressions",
+            prompt_language="ru",
+            files=files,
+            hidden_files=hidden_files,
+            user_request="Пользователь жалуется, что settlement иногда считает неправильно и audit расходится с основным отчетом. Прочитай Task.md и public tests. Исправь production-код так, чтобы система работала стабильно. Верни только измененные файлы.",
+            allowed_paths=["src/main/kotlin/**"],
+            forbidden_paths=["src/test/**", "src/hiddenTest/**", "Task.md"],
+            expected_changed_files=[
+                "src/main/kotlin/orders/util/SettlementPolicy.kt",
+                "src/main/kotlin/orders/parser/OrderLineParser.kt",
+                "src/main/kotlin/orders/service/OrderNormalizer.kt",
+                "src/main/kotlin/orders/service/OrderCalculator.kt",
+                "src/main/kotlin/orders/service/CustomerRanking.kt",
+                "src/main/kotlin/orders/service/OrderReportService.kt",
+            ],
+            must_contain_in_changed={
+                "src/main/kotlin/orders/service/OrderCalculator.kt": [
+                    "calculatePreTaxSubtotal",
+                    "calculatePayable",
+                    "normalizer.normalizedSubtotal",
+                ],
+                "src/main/kotlin/orders/service/OrderNormalizer.kt": [
+                    '"EXPRESS"',
+                    '"LOCKER"',
+                    '"PARTNER"',
+                ],
+            },
+            forbidden_patterns_in_changed={
+                "src/main/kotlin/orders/service/CustomerRanking.kt": [
+                    "thenByDescending { it.customerId }",
+                ],
+                "src/main/kotlin/orders/service/OrderReportService.kt": [
+                    ").take(10)",
+                ],
+            },
+        )
