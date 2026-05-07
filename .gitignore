@@ -224,3 +224,5 @@ node_modules/
 /scripts/AGENTS.md
 /scripts/hf_cache.db
 /scripts/hf_cache.db-journal
+/scripts/generated_tasks/kotlin_task_32k.txt
+/scripts/generated_tasks/task_32k.txt
