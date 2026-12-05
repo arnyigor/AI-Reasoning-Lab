@@ -409,16 +409,31 @@ def test_reporter_end_to_end_excludes_infra_rows(tmp_path):
 
 
 def test_historical_results_are_unchanged():
+    """История читается целиком, кроме записей, которые политика исключает сама."""
     raw_dir = Path("results/raw")
     expected = 0
+    excluded = 0
     for path in raw_dir.glob("*.json"):
         try:
-            expected += len(json.loads(path.read_text(encoding="utf-8")))
+            payload = json.loads(path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
             continue
+        if not isinstance(payload, list):
+            continue
+        expected += len(payload)
+        for record in payload:
+            if not isinstance(record, dict):
+                continue
+            if record.get("verification_status") in {"INFRA_ERROR", "INVALID_CASE", "NOT_VERIFIED"}:
+                excluded += 1
+            elif record.get("unsafe_execution"):
+                excluded += 1
     loaded = Reporter(raw_dir)._load_all_results()
-    assert len(loaded) == expected
-    assert "verification_status" not in loaded.columns
+    assert len(loaded) == expected - excluded
+    if "verification_status" in loaded.columns:
+        assert not loaded["verification_status"].isin(
+            {"INFRA_ERROR", "INVALID_CASE", "NOT_VERIFIED"}
+        ).any()
 
 
 # --- 8. t03_code_gen на безопасном исполнителе --------------------------------
