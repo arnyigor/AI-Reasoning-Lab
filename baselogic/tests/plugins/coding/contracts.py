@@ -37,6 +37,9 @@ from baselogic.core.generated_case import (
 #: Уровни сложности: правила, объём сценария и требования к реализации.
 DIFFICULTIES = ("L1", "L2", "L3")
 
+#: Версия политики оценки: меняет веса и правила статуса, поэтому входит в манифест.
+SCORING_POLICY_VERSION = "1.0.0"
+
 
 @dataclass(frozen=True)
 class ProblemSpecification:
@@ -91,12 +94,17 @@ class PromptBuilder:
     """Собирает текст задания из спецификации."""
 
     def build(self, spec: ProblemSpecification) -> str:
+        interface_header = (
+            "Интерфейс (многофайловое решение, без внешних зависимостей):"
+            if spec.requires_multi_file
+            else "Интерфейс (ровно один модуль, без внешних зависимостей):"
+        )
         lines: List[str] = [
             f"Задача: {spec.title}",
             "",
             f"Уровень сложности: {spec.difficulty}",
             "",
-            "Интерфейс (ровно один модуль, без внешних зависимостей):",
+            interface_header,
             "",
             "```python",
             spec.interface,
@@ -113,7 +121,10 @@ class PromptBuilder:
                 "Правила:",
                 "- КАЖДАЯ команда возвращает значение; неверные аргументы возвращают",
                 '  строку "error", а не исключение;',
+                "- начальное состояние пустое (нет товаров, задач, броней, порогов);",
                 "- состояние живёт между вызовами solve внутри одного процесса;",
+                "- типы сравниваются строго: int и float не взаимозаменяемы (2 != 2.0),",
+                "  True != 1; возвращайте ровно те типы, что указаны в семантике;",
                 "- ответ — только код, без объяснений.",
             ]
         )
@@ -289,6 +300,23 @@ class ProblemTemplate:
             "    with open(STATE_FILE, 'w', encoding='utf-8') as handle:\n"
             "        json.dump(data, handle, sort_keys=True)\n"
         )
+
+
+#: Служебные файлы валидатора. Решение модели не может их определять: иначе
+#: можно подменить драйвер, операции или файл результатов.
+RESERVED_FILES = frozenset({"driver.py", "series.py"})
+
+
+def is_reserved_file(name: str) -> bool:
+    """Служебный ли файл (по имени): драйвер, обёртка, ops/results."""
+    normalized = str(name).replace("\\", "/").split("/")[-1]
+    if normalized in RESERVED_FILES:
+        return True
+    return (
+        normalized.startswith("ops_")
+        or normalized.startswith("results")
+        or normalized.startswith("ops.")
+    ) and normalized.endswith((".jsonl", ".json"))
 
 
 def files_from_answer(answer: str, spec: ProblemSpecification) -> Optional[Dict[str, str]]:

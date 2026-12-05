@@ -1,84 +1,87 @@
-# Пилотная калибровка Coding Generator (Фаза 6)
+# Пилотная калибровка Coding Generator (P2.2)
 
-Манифест одинаковых задач для трёх моделей. **Полный бенчмарк не запускается
-автоматически** — команды приведены для ручного запуска.
+Манифест одинаковых задач для трёх моделей. Полный бенчмарк автоматически не
+запускается: команды приведены для ручного запуска.
 
-## Manifest
+## Манифест
 
-| Параметр | Значение |
-|---|---|
-| Генератор | `t_coding` (единый плагин) |
-| Шаблоны/уровни | `cart` L1; `inventory` L1–L3; `scheduler` L1–L3; `booking` L1–L3 — 10 пар |
-| Кейсов на модель | 20 (два прохода матрицы) |
-| Seed | `20260101` (фиксирован для всех моделей) |
-| Язык решения | Python |
-| Исполнение | нативный backend (Job Objects), `BC_ALLOW_UNSAFE_EXECUTION=1` |
-| Записей unsafe в рейтинге | исключаются по умолчанию; для пилота допустимо `BC_RATING_INCLUDE_NATIVE=1` |
+* файл: `baselogic/tests/plugins/coding/manifests/pilot_20260101.json`
+* `manifest_id`: `75859803fb1ba44a`
+* seed: `20260101`, 10 пар (шаблон, уровень) × 2 варианта = **20 кейсов**
+* версии: генератор `2.2.0`, валидатор `1.2.0`, scoring `1.0.0`
+* шаблоны: `cart` (component, L1), `inventory`/`scheduler`/`booking` (application, L1–L3)
+* оба варианта бизнес-правила покрыты манифестом (`round/ceil`, `error/backorder`,
+  `lexicographic/fifo`, `half_open/inclusive`)
 
-Модели (заполнить фактические имена, доступные провайдеру):
+Проверки манифеста: `pytest tests/test_coding_manifest.py` (совпадение с
+пересборкой, воспроизводимость prompt/сценария/спецификации, покрытие вариантов).
 
-| Уровень | Модель | Ожидаемый профиль |
+## Модели (3 уровня)
+
+Названия подставить под доступные провайдеру; на этой машине локальный сервер
+(`127.0.0.1:8091`) не запущен, OpenRouter доступен (428 моделей).
+
+| Роль | Пример класса | Идентификатор |
 |---|---|---|
-| small | `<SMALL_MODEL>` | 2–7 B, слабая валидация аргументов |
-| medium | `<MEDIUM_MODEL>` | ~20–30 B, проходит L1, ошибается на L2/L3 |
-| large | `<LARGE_MODEL>` | ~30+ B, близко к эталону |
-| reference | `reference (эталон)` | контроль: обязан дать 1.0 на всех 20 кейсах |
+| small | 3–8B | `<SMALL_MODEL>` |
+| medium | 20–35B | `<MEDIUM_MODEL>` |
+| large | 70B+ / frontier | `<LARGE_MODEL>` |
 
-Количество запросов: **20 кейсов × 4 модели = 80**. Плюс эталонный контроль
-(локальный, без запросов к моделям) — 20 прогонов внутри тестов.
+## Запросы
 
-## Команды запуска
+* 20 кейсов × 3 модели = **60 запросов**, по одному ответу на кейс;
+* без автоматического исправления: неудачный кейс не перезапрашивается;
+* `temperature=0`, `max_tokens>=3072` (многофайловые ответы L3 длиннее);
+* один и тот же prompt (гарантирован манифестом и проверкой `prompt_sha256`).
 
-Контроль эталона (без моделей):
-
-```bash
-python -m pytest tests/test_coding_generator.py -q
-```
-
-Матрица проверок: эталон обязан получать 1.0 на каждом шаблоне и уровне.
-
-Пилотный прогон одной модели:
+## Конфигурация запуска
 
 ```bash
-# .env: BC_TESTS_TO_RUN="t_coding", BC_MODELS_0_* — параметры модели
-set BC_ALLOW_UNSAFE_EXECUTION=1
-python run.py
+# 1) манифест пилота (обязательно: фиксирует набор и порядок кейсов)
+export BC_CODING_MANIFEST=baselogic/tests/plugins/coding/manifests/pilot_20260101.json
+export BC_TESTS_TO_RUN="t_coding"
+export BC_RUNS_PER_TEST=20          # 20 кейсов на модель (по числу кейсов манифеста)
+
+# 2) явный opt-in нативного исполнения (не включается автоматически)
+export BC_ALLOW_UNSAFE_EXECUTION=1
+
+# 3) модели (пример: одна за прогон)
+export BC_MODELS_0_NAME="<MODEL_ID>"
+export BC_MODELS_0_CLIENT_TYPE="openai_compatible"
+export BC_MODELS_0_API_BASE="https://openrouter.ai/api/v1"
+export BC_MODELS_0_API_KEY="<ключ>"
+export BC_MODELS_0_GENERATION_MAX_TOKENS="3072"
+export BC_MODELS_0_GENERATION_TEMPERATURE="0"
+
+# 4) отдельный каталог результатов, чтобы не перезаписать историю
+python scripts/run_baselogic_benchmark.py
 ```
 
-Ограничение набора шаблонов/уровней (для точечных проверок) — пока только через
-конструктор генератора:
-
-```python
-CodingTaskGenerator('t_coding', seed=20260101, template_id='booking', difficulty='L3')
-```
-
-Парный прогон трёх моделей без изменения `.env`:
+Результаты пишутся в `results/raw/*.json` новыми файлами: существующие не
+перезаписываются. Отчёт по пилоту:
 
 ```bash
-for m in <SMALL_MODEL> <MEDIUM_MODEL> <LARGE_MODEL>; do
-  BC_MODELS_0_NAME="$m" BC_TESTS_TO_RUN="t_coding" python run.py
-done
+python scripts/coding_pilot_report.py   --manifest baselogic/tests/plugins/coding/manifests/pilot_20260101.json   --results results/raw
 ```
 
 ## Ожидаемый формат отчёта
 
-`BASE_LOGIC_BENCHMARK_REPORT.md`:
+```
+модель              кейсов  Pass Rate  Mean Score  Coverage
+...
+## Семейство            (mean_score по component/application)
+## Шаблон/уровень       (mean_score по каждой паре)
+## Уровень              (mean_score по L1/L2/L3)
+## Ошибки по классам    (compile, runtime, format, business_rule,
+                        persistence, execution, infra)
+## Время и токены       (среднее время, средние токены; PP/TG/TTFT — если есть)
+```
 
-1. Прежние разделы (Trust Score, латентность) — без изменений.
-2. В конце — блок «🧩 Метрики Coding Generator»:
-   - сводная таблица: Модель | Pass Rate | Mean Functional Score | Coverage | Кейсов;
-   - разбивка по Семейству, Шаблону, Уровню сложности.
-3. `results/raw/*_t_coding.json` — по записи на кейс, с полями `template_id`,
-   `template_version`, `difficulty`, `test_family`, `score`,
-   `verification_status`, `execution_backend`, `isolation_level`,
-   `unsafe_execution`.
+## Важно
 
-## Критерии калибровки (до запуска полного рейтинга)
-
-* эталонная реализация: 20/20 `PASS`, score 1.0;
-* малая модель: Pass Rate ≤ 0.3, ожидаемые провалы — нехватка валидации и
-  игнорирование бизнес-правил;
-* средняя модель: Pass Rate 0.3–0.7, провалы концентрируются на L2/L3;
-* большая модель: Pass Rate ≥ 0.7;
-* если все три модели дают одинаковый результат — сложность откалибрована плохо
-  и требуется правка шаблонов (а не увеличение длины промпта).
+* Нативное исполнение **не изолирует** файловую систему и сеть: Job Objects дают
+  лимиты памяти/процессов, но не песочницу. `BC_ALLOW_UNSAFE_EXECUTION=1`
+  включается только вручную, записи помечаются `unsafe_execution=true` и по
+  умолчанию не входят в официальный рейтинг.
+* Coverage считается относительно манифеста (10 пар), а не по присутствующим
+  записям; записи других `manifest_id` в метрики не попадают.

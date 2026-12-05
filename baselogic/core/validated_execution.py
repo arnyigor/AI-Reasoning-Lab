@@ -54,6 +54,9 @@ RESULTS_FILE = "results.jsonl"
 #: Ограничения на объём данных протокола.
 MAX_OPS = 2_000
 MAX_RESULT_LINES = 5_000
+
+#: Версия протокола проверки: входит в манифест, чтобы версии не смешивались.
+VALIDATOR_VERSION = "1.2.0"
 MAX_RESULT_BYTES = 2 * 1024 * 1024
 
 _DRIVER_SOURCE = '''

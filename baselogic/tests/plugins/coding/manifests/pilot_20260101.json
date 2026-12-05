@@ -1,0 +1,834 @@
+{
+  "cases": [
+    {
+      "case_id": "75859803fb1ba44a:00",
+      "case_index": 0,
+      "difficulty": "L1",
+      "family": "component",
+      "index": 0,
+      "ops_count": 10,
+      "prompt_sha256": "1d4024a4dc2198018dbeea02b934b08f828004fc11b7abef72cf32af55494940",
+      "required_commands": [
+        "add",
+        "checkout",
+        "coupon",
+        "remove",
+        "total"
+      ],
+      "requires_multi_file": false,
+      "requires_persistence": false,
+      "scenario_sha256": "c6768a8dd8d674dc278b88770cda10e2e83593a1b732cddf97baa0eda7542c65",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L1",
+        "entities": {
+          "rounding": "ceil"
+        },
+        "family": "component",
+        "template_id": "cart",
+        "template_version": "1.0.0+l1"
+      },
+      "template_id": "cart",
+      "template_version": "1.0.0+l1",
+      "variant": "rounding=ceil"
+    },
+    {
+      "case_id": "75859803fb1ba44a:01",
+      "case_index": 1,
+      "difficulty": "L1",
+      "family": "component",
+      "index": 1,
+      "ops_count": 10,
+      "prompt_sha256": "fce6c64488acb0dee1c2ec62ca33af8112c3e130503209024b3b1003ff3c308f",
+      "required_commands": [
+        "add",
+        "checkout",
+        "coupon",
+        "remove",
+        "total"
+      ],
+      "requires_multi_file": false,
+      "requires_persistence": false,
+      "scenario_sha256": "2a9fb8d01ef1b5c9a364f4368b7efa79fb73a6fc120b018b83172e662d48afe3",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L1",
+        "entities": {
+          "rounding": "round"
+        },
+        "family": "component",
+        "template_id": "cart",
+        "template_version": "1.0.0+l1"
+      },
+      "template_id": "cart",
+      "template_version": "1.0.0+l1",
+      "variant": "rounding=round"
+    },
+    {
+      "case_id": "75859803fb1ba44a:02",
+      "case_index": 0,
+      "difficulty": "L1",
+      "family": "application",
+      "index": 2,
+      "ops_count": 10,
+      "prompt_sha256": "167f2d961f510c45398322e4941ab6d65a4b78842e8b2f9255325dbaf417a0c7",
+      "required_commands": [
+        "issue",
+        "receive",
+        "release",
+        "reserve",
+        "stock",
+        "value"
+      ],
+      "requires_multi_file": false,
+      "requires_persistence": false,
+      "scenario_sha256": "ae5198e0bd3104994360443177d7e03307b08efa469efddb8b4d5991e7034693",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L1",
+        "entities": {
+          "policy": "backorder",
+          "skus": [
+            "gear",
+            "nut",
+            "shaft"
+          ]
+        },
+        "family": "application",
+        "template_id": "inventory",
+        "template_version": "1.0.0+l1"
+      },
+      "template_id": "inventory",
+      "template_version": "1.0.0+l1",
+      "variant": "policy=backorder"
+    },
+    {
+      "case_id": "75859803fb1ba44a:03",
+      "case_index": 1,
+      "difficulty": "L1",
+      "family": "application",
+      "index": 3,
+      "ops_count": 10,
+      "prompt_sha256": "5d27919aa2afd72a5b164d0a84666da00f026e2414cd84bc20b4ba2d0db74b0f",
+      "required_commands": [
+        "issue",
+        "receive",
+        "release",
+        "reserve",
+        "stock",
+        "value"
+      ],
+      "requires_multi_file": false,
+      "requires_persistence": false,
+      "scenario_sha256": "8bfbf6c98dc78f0d89935fa03c8afee1f58c13b0d8904e18003901ea38bc4c8d",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L1",
+        "entities": {
+          "policy": "error",
+          "skus": [
+            "gear",
+            "seal",
+            "shaft"
+          ]
+        },
+        "family": "application",
+        "template_id": "inventory",
+        "template_version": "1.0.0+l1"
+      },
+      "template_id": "inventory",
+      "template_version": "1.0.0+l1",
+      "variant": "policy=error"
+    },
+    {
+      "case_id": "75859803fb1ba44a:04",
+      "case_index": 0,
+      "difficulty": "L2",
+      "family": "application",
+      "index": 4,
+      "ops_count": 14,
+      "prompt_sha256": "e843989e79bbe8c285a63a875bfaa4a83710cf94cf25a984c693d32e673ce823",
+      "required_commands": [
+        "issue",
+        "low_stock",
+        "receive",
+        "release",
+        "reserve",
+        "set_threshold",
+        "stock",
+        "value"
+      ],
+      "requires_multi_file": false,
+      "requires_persistence": false,
+      "scenario_sha256": "f77856fb5bc20a1aaf77e0091769148fb833bda7cd013adeda21538d8ca31cd0",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L2",
+        "entities": {
+          "policy": "backorder",
+          "skus": [
+            "bolt",
+            "gear",
+            "nut"
+          ]
+        },
+        "family": "application",
+        "template_id": "inventory",
+        "template_version": "1.0.0+l2"
+      },
+      "template_id": "inventory",
+      "template_version": "1.0.0+l2",
+      "variant": "policy=backorder"
+    },
+    {
+      "case_id": "75859803fb1ba44a:05",
+      "case_index": 2,
+      "difficulty": "L2",
+      "family": "application",
+      "index": 5,
+      "ops_count": 14,
+      "prompt_sha256": "e461c136e4ac747188dc83794b4e3b60f8146641aff5bbc78d59cc4e794306e1",
+      "required_commands": [
+        "issue",
+        "low_stock",
+        "receive",
+        "release",
+        "reserve",
+        "set_threshold",
+        "stock",
+        "value"
+      ],
+      "requires_multi_file": false,
+      "requires_persistence": false,
+      "scenario_sha256": "0de389b008416988f611035261e40204fa00d29d4e60731f0eaea2a0dd674e15",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L2",
+        "entities": {
+          "policy": "error",
+          "skus": [
+            "gear",
+            "nut",
+            "shaft"
+          ]
+        },
+        "family": "application",
+        "template_id": "inventory",
+        "template_version": "1.0.0+l2"
+      },
+      "template_id": "inventory",
+      "template_version": "1.0.0+l2",
+      "variant": "policy=error"
+    },
+    {
+      "case_id": "75859803fb1ba44a:06",
+      "case_index": 0,
+      "difficulty": "L3",
+      "family": "application",
+      "index": 6,
+      "ops_count": 21,
+      "prompt_sha256": "9533d8f5d4fc6156dcd62bb57b24b7e5491ebaf0aeb2730bb99e19f017cdf693",
+      "required_commands": [
+        "issue",
+        "low_stock",
+        "receive",
+        "release",
+        "reserve",
+        "set_threshold",
+        "snapshot",
+        "stock",
+        "value"
+      ],
+      "requires_multi_file": true,
+      "requires_persistence": true,
+      "scenario_sha256": "ef3331450299fe2dfbf3dc8588f3093678d4ec1165b39fc8c57a017d81012e25",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L3",
+        "entities": {
+          "policy": "error",
+          "skus": [
+            "gear",
+            "seal",
+            "shaft"
+          ]
+        },
+        "family": "application",
+        "template_id": "inventory",
+        "template_version": "1.0.0+l3"
+      },
+      "template_id": "inventory",
+      "template_version": "1.0.0+l3",
+      "variant": "policy=error"
+    },
+    {
+      "case_id": "75859803fb1ba44a:07",
+      "case_index": 1,
+      "difficulty": "L3",
+      "family": "application",
+      "index": 7,
+      "ops_count": 21,
+      "prompt_sha256": "4f653e6dc0305266fffd1e2d856379aea39e47a2b65a4b5b747a56ccd45ef2c7",
+      "required_commands": [
+        "issue",
+        "low_stock",
+        "receive",
+        "release",
+        "reserve",
+        "set_threshold",
+        "snapshot",
+        "stock",
+        "value"
+      ],
+      "requires_multi_file": true,
+      "requires_persistence": true,
+      "scenario_sha256": "09917834199f66e193ed693552eb0c29d8f274add039c93185ed1d2871db17ec",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L3",
+        "entities": {
+          "policy": "backorder",
+          "skus": [
+            "bolt",
+            "gear",
+            "seal"
+          ]
+        },
+        "family": "application",
+        "template_id": "inventory",
+        "template_version": "1.0.0+l3"
+      },
+      "template_id": "inventory",
+      "template_version": "1.0.0+l3",
+      "variant": "policy=backorder"
+    },
+    {
+      "case_id": "75859803fb1ba44a:08",
+      "case_index": 0,
+      "difficulty": "L1",
+      "family": "application",
+      "index": 8,
+      "ops_count": 14,
+      "prompt_sha256": "d95965d37ae2317711b92b31de63555840564709602a4a525d8879997f03cdaf",
+      "required_commands": [
+        "cancel",
+        "pending",
+        "run_next",
+        "submit"
+      ],
+      "requires_multi_file": false,
+      "requires_persistence": false,
+      "scenario_sha256": "9207d0977e3621842ae5596e0081e834fc6fe7a4a01cba7648d5be5700e1751a",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L1",
+        "entities": {
+          "max_priority": 5,
+          "tasks": [
+            "alpha",
+            "delta",
+            "omega",
+            "sigma"
+          ],
+          "tie_break": "lexicographic"
+        },
+        "family": "application",
+        "template_id": "scheduler",
+        "template_version": "1.0.0+l1"
+      },
+      "template_id": "scheduler",
+      "template_version": "1.0.0+l1",
+      "variant": "tie_break=lexicographic"
+    },
+    {
+      "case_id": "75859803fb1ba44a:09",
+      "case_index": 1,
+      "difficulty": "L1",
+      "family": "application",
+      "index": 9,
+      "ops_count": 14,
+      "prompt_sha256": "0062acfc8b93ff785ead465f203a618a375adbe705523d22d7eee3358998ff7c",
+      "required_commands": [
+        "cancel",
+        "pending",
+        "run_next",
+        "submit"
+      ],
+      "requires_multi_file": false,
+      "requires_persistence": false,
+      "scenario_sha256": "3ea13d969a2f2d935e143b2d7f23d70a66f295f5699d918df3a4a2b027352775",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L1",
+        "entities": {
+          "max_priority": 9,
+          "tasks": [
+            "alpha",
+            "delta",
+            "gamma",
+            "omega"
+          ],
+          "tie_break": "fifo"
+        },
+        "family": "application",
+        "template_id": "scheduler",
+        "template_version": "1.0.0+l1"
+      },
+      "template_id": "scheduler",
+      "template_version": "1.0.0+l1",
+      "variant": "tie_break=fifo"
+    },
+    {
+      "case_id": "75859803fb1ba44a:10",
+      "case_index": 0,
+      "difficulty": "L2",
+      "family": "application",
+      "index": 10,
+      "ops_count": 18,
+      "prompt_sha256": "7bab7676fb3773da61006e1b87138d4cf90438c1b87f046de732cc2bc19ee613",
+      "required_commands": [
+        "bump",
+        "cancel",
+        "estimate",
+        "pending",
+        "run_next",
+        "submit"
+      ],
+      "requires_multi_file": false,
+      "requires_persistence": false,
+      "scenario_sha256": "77e2d1a529b940f4feb5c3c07362f6a827f5d104eb4245ae1b26532321dc2aa0",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L2",
+        "entities": {
+          "max_priority": 5,
+          "tasks": [
+            "alpha",
+            "beta",
+            "omega",
+            "sigma"
+          ],
+          "tie_break": "fifo"
+        },
+        "family": "application",
+        "template_id": "scheduler",
+        "template_version": "1.0.0+l2"
+      },
+      "template_id": "scheduler",
+      "template_version": "1.0.0+l2",
+      "variant": "tie_break=fifo"
+    },
+    {
+      "case_id": "75859803fb1ba44a:11",
+      "case_index": 2,
+      "difficulty": "L2",
+      "family": "application",
+      "index": 11,
+      "ops_count": 18,
+      "prompt_sha256": "24b49fdf059b54d570fb47266c528bfd8565aea3a06c66fa4c59793ad3199259",
+      "required_commands": [
+        "bump",
+        "cancel",
+        "estimate",
+        "pending",
+        "run_next",
+        "submit"
+      ],
+      "requires_multi_file": false,
+      "requires_persistence": false,
+      "scenario_sha256": "a01934b44439e22cf2888a41c7607c6ab35803c4717cf60c6275bdcab157059d",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L2",
+        "entities": {
+          "max_priority": 9,
+          "tasks": [
+            "delta",
+            "gamma",
+            "omega",
+            "sigma"
+          ],
+          "tie_break": "lexicographic"
+        },
+        "family": "application",
+        "template_id": "scheduler",
+        "template_version": "1.0.0+l2"
+      },
+      "template_id": "scheduler",
+      "template_version": "1.0.0+l2",
+      "variant": "tie_break=lexicographic"
+    },
+    {
+      "case_id": "75859803fb1ba44a:12",
+      "case_index": 0,
+      "difficulty": "L3",
+      "family": "application",
+      "index": 12,
+      "ops_count": 25,
+      "prompt_sha256": "13e195c6e8455cf3f5152b68461ff80551b2086b24416a30d4a9ff39c59d28e2",
+      "required_commands": [
+        "bump",
+        "cancel",
+        "estimate",
+        "pending",
+        "run_next",
+        "snapshot",
+        "submit"
+      ],
+      "requires_multi_file": true,
+      "requires_persistence": true,
+      "scenario_sha256": "778fdf4adead80f103151808e7d5ac288b39c37c5dc81fbd3b476bd9fd5eb48e",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L3",
+        "entities": {
+          "max_priority": 5,
+          "tasks": [
+            "beta",
+            "delta",
+            "gamma",
+            "sigma"
+          ],
+          "tie_break": "lexicographic"
+        },
+        "family": "application",
+        "template_id": "scheduler",
+        "template_version": "1.0.0+l3"
+      },
+      "template_id": "scheduler",
+      "template_version": "1.0.0+l3",
+      "variant": "tie_break=lexicographic"
+    },
+    {
+      "case_id": "75859803fb1ba44a:13",
+      "case_index": 1,
+      "difficulty": "L3",
+      "family": "application",
+      "index": 13,
+      "ops_count": 25,
+      "prompt_sha256": "952fcbced2d31b0d7657ba59da994816b800d5212098948e1a3016d9b4e2e1fb",
+      "required_commands": [
+        "bump",
+        "cancel",
+        "estimate",
+        "pending",
+        "run_next",
+        "snapshot",
+        "submit"
+      ],
+      "requires_multi_file": true,
+      "requires_persistence": true,
+      "scenario_sha256": "dc1840e65232697ae582a830bad12ab27587e964308d6348b26700e6daa0fcb8",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L3",
+        "entities": {
+          "max_priority": 9,
+          "tasks": [
+            "alpha",
+            "delta",
+            "gamma",
+            "omega"
+          ],
+          "tie_break": "fifo"
+        },
+        "family": "application",
+        "template_id": "scheduler",
+        "template_version": "1.0.0+l3"
+      },
+      "template_id": "scheduler",
+      "template_version": "1.0.0+l3",
+      "variant": "tie_break=fifo"
+    },
+    {
+      "case_id": "75859803fb1ba44a:14",
+      "case_index": 0,
+      "difficulty": "L1",
+      "family": "application",
+      "index": 14,
+      "ops_count": 10,
+      "prompt_sha256": "0f0179f4b6bc16695dd0f7c9d8b92ca3ed12622e8c8c4569742d0d98d956813c",
+      "required_commands": [
+        "book",
+        "cancel",
+        "schedule"
+      ],
+      "requires_multi_file": false,
+      "requires_persistence": false,
+      "scenario_sha256": "527d224ac7d2018e7b9494fea20f81f1df95fdfff5a5df96971974de788b45c1",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L1",
+        "entities": {
+          "overlap": "half_open",
+          "resources": [
+            "room-b",
+            "room-c"
+          ],
+          "users": [
+            "ivanov",
+            "petrov"
+          ]
+        },
+        "family": "application",
+        "template_id": "booking",
+        "template_version": "1.0.0+l1"
+      },
+      "template_id": "booking",
+      "template_version": "1.0.0+l1",
+      "variant": "overlap=half_open"
+    },
+    {
+      "case_id": "75859803fb1ba44a:15",
+      "case_index": 2,
+      "difficulty": "L1",
+      "family": "application",
+      "index": 15,
+      "ops_count": 10,
+      "prompt_sha256": "568a1da3f3d9c9f1f218aeea88db8bdcf6ccae691c056d9f17db060539c13b7c",
+      "required_commands": [
+        "book",
+        "cancel",
+        "schedule"
+      ],
+      "requires_multi_file": false,
+      "requires_persistence": false,
+      "scenario_sha256": "30650fd6192f25431122f85b3da8cb271fb9a02e35bff16b45064a741b425256",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L1",
+        "entities": {
+          "overlap": "inclusive",
+          "resources": [
+            "room-a",
+            "room-d"
+          ],
+          "users": [
+            "petrov",
+            "sidorov"
+          ]
+        },
+        "family": "application",
+        "template_id": "booking",
+        "template_version": "1.0.0+l1"
+      },
+      "template_id": "booking",
+      "template_version": "1.0.0+l1",
+      "variant": "overlap=inclusive"
+    },
+    {
+      "case_id": "75859803fb1ba44a:16",
+      "case_index": 0,
+      "difficulty": "L2",
+      "family": "application",
+      "index": 16,
+      "ops_count": 14,
+      "prompt_sha256": "a21c049088e60c7540b0631782029d18348807048233be0ef4e05dc27e89d0a7",
+      "required_commands": [
+        "book",
+        "cancel",
+        "extend",
+        "schedule"
+      ],
+      "requires_multi_file": false,
+      "requires_persistence": false,
+      "scenario_sha256": "5f306a318434e47aa5243f0f80be7d54958b80fe79bfd9dada336d07c4a2e48f",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L2",
+        "entities": {
+          "overlap": "half_open",
+          "resources": [
+            "room-a",
+            "room-c"
+          ],
+          "users": [
+            "ivanov",
+            "sidorov"
+          ]
+        },
+        "family": "application",
+        "template_id": "booking",
+        "template_version": "1.0.0+l2"
+      },
+      "template_id": "booking",
+      "template_version": "1.0.0+l2",
+      "variant": "overlap=half_open"
+    },
+    {
+      "case_id": "75859803fb1ba44a:17",
+      "case_index": 2,
+      "difficulty": "L2",
+      "family": "application",
+      "index": 17,
+      "ops_count": 14,
+      "prompt_sha256": "14155a62b23d79b0a9abf8f53dfae8a6cc0b6e4ce85a7e60ed085a83e9615df1",
+      "required_commands": [
+        "book",
+        "cancel",
+        "extend",
+        "schedule"
+      ],
+      "requires_multi_file": false,
+      "requires_persistence": false,
+      "scenario_sha256": "8b98903720a6bde349a6402070c28d0b8089a41a0f4d31ba5a44e532acc7e463",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L2",
+        "entities": {
+          "overlap": "inclusive",
+          "resources": [
+            "room-a",
+            "room-b"
+          ],
+          "users": [
+            "ivanov",
+            "petrov"
+          ]
+        },
+        "family": "application",
+        "template_id": "booking",
+        "template_version": "1.0.0+l2"
+      },
+      "template_id": "booking",
+      "template_version": "1.0.0+l2",
+      "variant": "overlap=inclusive"
+    },
+    {
+      "case_id": "75859803fb1ba44a:18",
+      "case_index": 0,
+      "difficulty": "L3",
+      "family": "application",
+      "index": 18,
+      "ops_count": 21,
+      "prompt_sha256": "73d4ae366d016192598d4f6d1183b7fe422035bf5fcecb49edd62a66db35ebc5",
+      "required_commands": [
+        "book",
+        "cancel",
+        "extend",
+        "schedule",
+        "snapshot"
+      ],
+      "requires_multi_file": true,
+      "requires_persistence": true,
+      "scenario_sha256": "3d09fc101ce92d8ddeb8f5f0d1c56dcebc23e421dbd3e37fb27d31733189c0a5",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L3",
+        "entities": {
+          "overlap": "half_open",
+          "resources": [
+            "room-b",
+            "room-c"
+          ],
+          "users": [
+            "ivanov",
+            "sidorov"
+          ]
+        },
+        "family": "application",
+        "template_id": "booking",
+        "template_version": "1.0.0+l3"
+      },
+      "template_id": "booking",
+      "template_version": "1.0.0+l3",
+      "variant": "overlap=half_open"
+    },
+    {
+      "case_id": "75859803fb1ba44a:19",
+      "case_index": 2,
+      "difficulty": "L3",
+      "family": "application",
+      "index": 19,
+      "ops_count": 21,
+      "prompt_sha256": "0aadf4f1a19e8c591c7fd42789c62fbb1b7e3722f931fc9522ef089ef41377cd",
+      "required_commands": [
+        "book",
+        "cancel",
+        "extend",
+        "schedule",
+        "snapshot"
+      ],
+      "requires_multi_file": true,
+      "requires_persistence": true,
+      "scenario_sha256": "9488ce963a6880640dcf8d7434c1a00ae2e192c7fc275e666fd1d55ec806134f",
+      "seed": 20260101,
+      "spec_fingerprint": {
+        "difficulty": "L3",
+        "entities": {
+          "overlap": "inclusive",
+          "resources": [
+            "room-a",
+            "room-d"
+          ],
+          "users": [
+            "ivanov",
+            "sidorov"
+          ]
+        },
+        "family": "application",
+        "template_id": "booking",
+        "template_version": "1.0.0+l3"
+      },
+      "template_id": "booking",
+      "template_version": "1.0.0+l3",
+      "variant": "overlap=inclusive"
+    }
+  ],
+  "cases_per_pair": 2,
+  "generator_version": "2.2.0",
+  "manifest_id": "75859803fb1ba44a",
+  "pairs": [
+    [
+      "cart",
+      "L1"
+    ],
+    [
+      "inventory",
+      "L1"
+    ],
+    [
+      "inventory",
+      "L2"
+    ],
+    [
+      "inventory",
+      "L3"
+    ],
+    [
+      "scheduler",
+      "L1"
+    ],
+    [
+      "scheduler",
+      "L2"
+    ],
+    [
+      "scheduler",
+      "L3"
+    ],
+    [
+      "booking",
+      "L1"
+    ],
+    [
+      "booking",
+      "L2"
+    ],
+    [
+      "booking",
+      "L3"
+    ]
+  ],
+  "purpose": "pilot_calibration",
+  "schema_version": 1,
+  "scoring_policy_version": "1.0.0",
+  "seed": 20260101,
+  "template_versions": {
+    "booking": "1.0.0",
+    "cart": "1.0.0",
+    "inventory": "1.0.0",
+    "scheduler": "1.0.0"
+  },
+  "validator_version": "1.2.0"
+}

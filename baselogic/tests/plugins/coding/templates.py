@@ -55,6 +55,40 @@ class _StatefulTemplate(ProblemTemplate):
 # ---------------------------------------------------------------------------
 
 
+    def _restart_prime_op(self, spec: ProblemSpecification):
+        """Операция, гарантирующая непустое состояние перед перезапуском."""
+        return None
+
+    def _finalize_scenario(
+        self, ops: List[Operation], spec: ProblemSpecification
+    ) -> List[Operation]:
+        """
+        Для персистентных шаблонов вставляет snapshot() в начало второго батча.
+
+        Без этого второй запуск может не зависеть от сохранённого состояния, и
+        проверка персистентности ничего не доказывает. Индексы операций
+        перенумеровываются: модель и хост видят один и тот же сценарий.
+        """
+        if not spec.requires_persistence or not ops:
+            return ops
+        chunk = (len(ops) + 1) // 2
+        if ops[chunk - 1].args[0] == "snapshot" or (
+            chunk < len(ops) and ops[chunk].args[0] == "snapshot"
+        ):
+            return ops
+        inserted: List[Operation] = []
+        prime = self._restart_prime_op(spec)
+        if prime is not None:
+            # Гарантирует непустое состояние на границе батчей: иначе проверка
+            # персистентности вырождается в сравнение двух пустых состояний.
+            inserted.append(Operation(-1, prime, kind="edge"))
+        inserted.append(Operation(-1, ("snapshot",), kind="edge"))
+        ops = ops[:chunk] + inserted + ops[chunk:]
+        return [
+            Operation(index, op.args, kind=op.kind) for index, op in enumerate(ops)
+        ]
+
+
 class CartTemplate(_StatefulTemplate):
     template_id = "cart"
     version = "1.0.0"
@@ -79,7 +113,7 @@ class CartTemplate(_StatefulTemplate):
         }
         return ProblemSpecification(
             template_id=self.template_id,
-            template_version=self.version,
+            template_version=f"{self.version}+{difficulty.lower()}",
             family=self.family,
             difficulty="L1",
             title=self.title,
@@ -199,7 +233,9 @@ def solve(command, *args):
             ops.append(Operation(op_id=len(ops), args=args))
         return ops
 
-    def invariants(self, spec: ProblemSpecification) -> List[Invariant]:
+    def invariants(
+        self, spec: ProblemSpecification
+    ) -> List[Invariant]:
         def checkout_clears(trace: Dict[int, Any], ops, spec: ProblemSpecification) -> Optional[str]:
             checkout_ids = [op.op_id for op in ops if op.args[0] == "checkout"]
             total_ids = [op.op_id for op in ops if op.args[0] == "total"]
@@ -230,6 +266,9 @@ def solve(command, *args):
 
 
 class InventoryTemplate(_StatefulTemplate):
+    def _restart_prime_op(self, spec: ProblemSpecification):
+        return ("receive", spec.entities["skus"][0], 3, 5.0)
+
     template_id = "inventory"
     version = "1.0.0"
     family = "application"
@@ -245,7 +284,7 @@ class InventoryTemplate(_StatefulTemplate):
             issue_rule = "issue(sku, qty) -> доступное количество после списания; нехватка допускается (доступное может стать отрицательным)"
             issue_text = "нехватка допускается: доступное количество может стать отрицательным"
         rules = {
-            "receive": "receive(sku, qty, unit_cost) -> количество на складе; qty <= 0 или unit_cost < 0 -> 'error'",
+            "receive": "receive(sku, qty, unit_cost) -> количество на складе (int); повторный вызов складывает qty и заменяет unit_cost; qty <= 0 или unit_cost < 0 -> 'error'",
             "issue": issue_rule,
             "reserve": "reserve(sku, qty) -> зарезервированное количество; qty <= 0 или доступное меньше qty -> 'error'",
             "release": "release(sku, qty) -> зарезервированное количество; qty <= 0 или qty больше резерва -> 'error'",
@@ -309,7 +348,10 @@ class InventoryTemplate(_StatefulTemplate):
         if spec.difficulty == "L3":
             extra_methods += '''
     def snapshot(self):
-        return {"items": self.data["items"], "thresholds": self.data["thresholds"]}
+        # Копия, а не ссылки: иначе значение, полученное в начале сценария,
+        # меняется задним числом при последующих операциях.
+        import json
+        return json.loads(json.dumps({"items": self.data["items"], "thresholds": self.data["thresholds"]}))
 '''
         body = f'''"""Управление запасами: эталонная реализация."""
 _DEFAULT = {{"items": {{}}, "thresholds": {{}}}}
@@ -433,9 +475,11 @@ def solve(command, *args):
                 add(("value",))
         if spec.difficulty == "L3":
             add(("snapshot",), "edge")
-        return ops
+        return self._finalize_scenario(ops, spec)
 
-    def invariants(self, spec: ProblemSpecification) -> List[Invariant]:
+    def invariants(
+        self, spec: ProblemSpecification
+    ) -> List[Invariant]:
         policy = spec.entities["policy"]
 
         def non_negative_available(trace: Dict[int, Any], ops, spec: ProblemSpecification) -> Optional[str]:
@@ -470,6 +514,9 @@ def solve(command, *args):
 
 
 class SchedulerTemplate(_StatefulTemplate):
+    def _restart_prime_op(self, spec: ProblemSpecification):
+        return ("submit", "restart-probe", 0, 1)
+
     template_id = "scheduler"
     version = "1.0.0"
     family = "application"
@@ -547,7 +594,8 @@ class SchedulerTemplate(_StatefulTemplate):
         if spec.difficulty == "L3":
             extra += '''
     def snapshot(self):
-        return {"tasks": self.data["tasks"], "order": self.data["order"]}
+        import json
+        return json.loads(json.dumps({"tasks": self.data["tasks"], "order": self.data["order"]}))
 '''
         tie_key = (
             'lambda name: (-self.data["tasks"][name]["priority"], name)'
@@ -656,9 +704,11 @@ def solve(command, *args):
             add(("run_next",), "edge")
         if spec.difficulty == "L3":
             add(("snapshot",), "edge")
-        return ops
+        return self._finalize_scenario(ops, spec)
 
-    def invariants(self, spec: ProblemSpecification) -> List[Invariant]:
+    def invariants(
+        self, spec: ProblemSpecification
+    ) -> List[Invariant]:
         def pending_is_sorted(trace: Dict[int, Any], ops, spec: ProblemSpecification) -> Optional[str]:
             for op_id, value in trace.items():
                 if isinstance(value, list) and value and value != sorted(value):
@@ -686,6 +736,9 @@ def solve(command, *args):
 
 
 class BookingTemplate(_StatefulTemplate):
+    def _restart_prime_op(self, spec: ProblemSpecification):
+        return ("book", spec.entities["resources"][0], 1000, 1010, spec.entities["users"][0])
+
     template_id = "booking"
     version = "1.0.0"
     family = "application"
@@ -700,7 +753,7 @@ class BookingTemplate(_StatefulTemplate):
         else:
             overlap_text = "интервалы замкнутые [start, end]: конец и начало на одной точке считаются пересечением"
         rules = {
-            "book": f"book(resource, start, end, user) -> идентификатор брони (int); end <= start или start < 0 или пересечение с существующей бронью того же ресурса -> 'error' ({overlap_text})",
+            "book": f"book(resource, start, end, user) -> идентификатор брони (int, монотонно возрастает с 1 и не переиспользуется после cancel); end <= start или start < 0 или пересечение с существующей бронью того же ресурса -> 'error' ({overlap_text})",
             "cancel": "cancel(booking_id) -> количество оставшихся броней; неизвестный id -> 'error'",
             "schedule": "schedule(resource) -> список броней вида [[start, end, user], ...], отсортированный по start; пустой ресурс -> []",
         }
@@ -756,7 +809,8 @@ class BookingTemplate(_StatefulTemplate):
         if spec.difficulty == "L3":
             extra += '''
     def snapshot(self):
-        return {"next_id": self.data["next_id"], "bookings": self.data["bookings"]}
+        import json
+        return json.loads(json.dumps({"next_id": self.data["next_id"], "bookings": self.data["bookings"]}))
 '''
         body = f'''"""Бронирование: эталонная реализация."""
 _DEFAULT = {{"bookings": {{}}, "next_id": 1}}
@@ -866,9 +920,11 @@ def solve(command, *args):
                 add(("schedule", resources[0]))
         if spec.difficulty == "L3":
             add(("snapshot",), "edge")
-        return ops
+        return self._finalize_scenario(ops, spec)
 
-    def invariants(self, spec: ProblemSpecification) -> List[Invariant]:
+    def invariants(
+        self, spec: ProblemSpecification
+    ) -> List[Invariant]:
         def ids_are_ints(trace: Dict[int, Any], ops, spec: ProblemSpecification) -> Optional[str]:
             for op in ops:
                 if op.args[0] != "book":

@@ -700,7 +700,32 @@ class Reporter:
 
         data["score"] = pd.to_numeric(data["score"], errors="coerce").fillna(0.0)
         data["is_correct"] = data["is_correct"].astype(bool)
-        matrix_pairs = int(data.groupby(["template_id", "difficulty"]).ngroups) or 1
+
+        # Версии не смешиваются: метрики считаются по одному (последнему) манифесту.
+        # Без манифеста остаётся поведение P2.1 — по всем записям с шаблоном.
+        if "manifest_id" in data.columns and data["manifest_id"].notna().any():
+            manifest_counts = data["manifest_id"].dropna().value_counts()
+            active_manifest = manifest_counts.index[0]
+            excluded = data["manifest_id"].notna() & (data["manifest_id"] != active_manifest)
+            if bool(excluded.any()):
+                log.info(
+                    "Метрики Coding: исключено записей других манифестов: %d (активный %s)",
+                    int(excluded.sum()),
+                    active_manifest,
+                )
+                data = data[~excluded]
+            declared_pairs = (
+                pd.to_numeric(data["manifest_pairs"], errors="coerce").dropna().max()
+                if "manifest_pairs" in data.columns
+                else None
+            )
+            matrix_pairs = int(declared_pairs) if declared_pairs else 0
+        else:
+            matrix_pairs = 0
+
+        # Знаменатель Coverage: манифест, а не присутствующие результаты.
+        if not matrix_pairs:
+            matrix_pairs = int(data.groupby(["template_id", "difficulty"]).ngroups) or 1
         per_model_pairs = data.groupby("model_name").apply(
             lambda group: group.groupby(["template_id", "difficulty"]).ngroups
         )

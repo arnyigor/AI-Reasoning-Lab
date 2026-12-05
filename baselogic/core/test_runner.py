@@ -555,6 +555,10 @@ class TestRunner:
             template_id = verification_result.get('template_id')
             template_version = verification_result.get('template_version')
             difficulty = verification_result.get('difficulty')
+            manifest_id = verification_result.get('manifest_id')
+            manifest_case_id = verification_result.get('manifest_case_id')
+            manifest_pairs = verification_result.get('manifest_pairs')
+            generator_version = verification_result.get('generator_version')
 
             status = "✅ УСПЕХ" if is_correct else "❌ НЕУДАЧА"
             log.info(
@@ -595,6 +599,10 @@ class TestRunner:
                 "template_id": template_id,
                 "template_version": template_version,
                 "difficulty": difficulty,
+                "manifest_id": manifest_id,
+                "manifest_case_id": manifest_case_id,
+                "manifest_pairs": manifest_pairs,
+                "generator_version": generator_version,
                 "execution_time_ms": exec_time_ms,
                 "verification_details": verification_result.get(
                     'details', {}

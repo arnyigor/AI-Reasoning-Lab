@@ -252,14 +252,26 @@ class VerificationResult:
         details.update(self.diagnostics)
         if self.reason:
             details["reason"] = self.reason
+        # Провенанс поднимается на верхний уровень: TestRunner сохраняет его в
+        # записи, Reporter считает покрытие и не смешивает версии.
+        lifted = {
+            key: self.diagnostics.get(key)
+            for key in (
+                "execution_backend",
+                "isolation_level",
+                "manifest_id",
+                "manifest_case_id",
+                "manifest_pairs",
+                "generator_version",
+            )
+        }
         return {
             "is_correct": self.is_correct,
             "score": self.score,
             "status": self.status,
             "details": details,
-            "execution_backend": self.diagnostics.get("execution_backend"),
-            "isolation_level": self.diagnostics.get("isolation_level"),
             "unsafe_execution": bool(self.diagnostics.get("unsafe_execution", False)),
+            **lifted,
         }
 
     def to_dict(self) -> Dict[str, Any]:

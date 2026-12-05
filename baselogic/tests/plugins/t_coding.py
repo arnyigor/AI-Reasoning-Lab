@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import os
 import random
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -34,6 +35,7 @@ from baselogic.tests.abstract_test_generator import AbstractTestGenerator
 from baselogic.tests.plugins.coding.contracts import (
     DIFFICULTIES,
     Invariant,
+    is_reserved_file,
     Operation,
     ProblemSpecification,
     PromptBuilder,
@@ -41,13 +43,20 @@ from baselogic.tests.plugins.coding.contracts import (
     ScoringPolicy,
     files_from_answer,
 )
+from baselogic.tests.plugins.coding.manifest import (
+    GENERATOR_VERSION,
+    build_case_parts,
+    load_manifest,
+    manifest_pairs,
+)
 from baselogic.tests.plugins.coding.templates import (
     MATRIX,
     TEMPLATES,
     get_template,
 )
 
-GENERATOR_VERSION = "2.1.0"
+#: Переменная окружения с путём к манифесту (пилотный набор).
+MANIFEST_ENV = "BC_CODING_MANIFEST"
 
 _FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 
@@ -95,6 +104,18 @@ def _spec_from_dict(payload: Dict[str, Any]) -> ProblemSpecification:
     )
 
 
+def _manifest_provenance(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Поля манифеста для записи результата (Coverage и версии)."""
+    provenance: Dict[str, Any] = {}
+    if payload.get("manifest_id"):
+        provenance["manifest_id"] = payload["manifest_id"]
+        provenance["manifest_pairs"] = int(payload.get("manifest_pairs") or 0)
+        provenance["manifest_case_id"] = payload.get("manifest_case_id")
+    if payload.get("generator_version"):
+        provenance["generator_version"] = payload["generator_version"]
+    return provenance
+
+
 def _ops_from_payload(ops: Sequence[Dict[str, Any]]) -> List[Operation]:
     return [
         Operation(
@@ -117,10 +138,19 @@ class CodingTaskGenerator(AbstractTestGenerator):
         template_id: Optional[str] = None,
         difficulty: Optional[str] = None,
         family: Optional[str] = None,
+        manifest_path: Optional[str] = None,
     ):
         super().__init__(test_id, seed=seed)
         self.prompt_builder = PromptBuilder()
         self.scoring = ScoringPolicy()
+        # Манифест фиксирует набор кейсов: seed, порядок, версии. Все модели,
+        # прогоняемые с одним манифестом, получают идентичные задания.
+        resolved_manifest = manifest_path or os.environ.get(MANIFEST_ENV)
+        self.manifest: Optional[Dict[str, Any]] = (
+            load_manifest(resolved_manifest) if resolved_manifest else None
+        )
+        if self.manifest is not None:
+            self.seed = int(self.manifest["seed"])
         self.plan: Tuple[Tuple[str, str], ...] = self._build_plan(
             template_id=template_id, difficulty=difficulty, family=family
         )
@@ -154,34 +184,43 @@ class CodingTaskGenerator(AbstractTestGenerator):
     # --- генерация ---------------------------------------------------------
 
     def generate(self) -> Dict[str, Any]:
-        template_id, difficulty = self.plan[self._case_index % len(self.plan)]
-        case_index = self._case_index
+        manifest_case: Optional[Dict[str, Any]] = None
+        if self.manifest is not None:
+            cases = self.manifest["cases"]
+            manifest_case = cases[self._case_index % len(cases)]
+            template_id = manifest_case["template_id"]
+            difficulty = manifest_case["difficulty"]
+            case_index = int(manifest_case["case_index"])
+        else:
+            template_id, difficulty = self.plan[self._case_index % len(self.plan)]
+            case_index = self._case_index
         self._case_index += 1
 
-        template = get_template(template_id)
-        spec_seed = derive_seed(self.seed, GENERATOR_VERSION, template_id, difficulty, case_index)
-        spec = template.build_spec(random.Random(spec_seed), difficulty)
-        scenario_seed = derive_seed(spec_seed, "scenario")
-        ops = template.build_scenario(
-            spec, random.Random(scenario_seed), template.scenario_size(difficulty)
-        )
-        prompt = self.prompt_builder.build(spec)
+        spec, ops, prompt = build_case_parts(self.seed, template_id, difficulty, case_index)
         spec_dict = _spec_to_dict(spec)
 
-        return {
-            "prompt": prompt,
-            "expected_output": {
-                "template_id": template_id,
-                "template_version": spec.template_version,
-                "family": spec.family,
-                "difficulty": difficulty,
-                "seed": self.seed,
-                "case_index": case_index,
-                "spec": spec_dict,
-                "spec_fingerprint": spec.fingerprint(),
-                "ops": [op.to_payload() for op in ops],
-            },
+        payload: Dict[str, Any] = {
+            "template_id": template_id,
+            "template_version": spec.template_version,
+            "family": spec.family,
+            "difficulty": difficulty,
+            "seed": self.seed,
+            "case_index": case_index,
+            "generator_version": GENERATOR_VERSION,
+            "spec": spec_dict,
+            "spec_fingerprint": spec.fingerprint(),
+            "ops": [op.to_payload() for op in ops],
         }
+        if manifest_case is not None:
+            payload.update(
+                {
+                    "manifest_id": self.manifest["manifest_id"],
+                    "manifest_pairs": manifest_pairs(self.manifest),
+                    "manifest_case_id": manifest_case["case_id"],
+                    "prompt_sha256": manifest_case["prompt_sha256"],
+                }
+            )
+        return {"prompt": prompt, "expected_output": payload}
 
     # --- проверка ----------------------------------------------------------
 
@@ -224,6 +263,16 @@ class CodingTaskGenerator(AbstractTestGenerator):
             )
 
         files = files_from_answer(_strip_fences(llm_output), spec)
+        if files is not None:
+            reserved = sorted(name for name in files if is_reserved_file(name))
+            if reserved:
+                return self._result(
+                    VerificationResult.failed(
+                        f"ответ определяет служебные файлы валидатора: {reserved}",
+                        diagnostics={"level": "extraction", "reserved_files": reserved},
+                    ),
+                    payload,
+                )
         if files is None:
             reason = (
                 "требуется многофайловое решение (маркеры # === FILE: ... ===)"
@@ -287,6 +336,7 @@ class CodingTaskGenerator(AbstractTestGenerator):
                 "isolation_level": report.execution.get("isolation"),
                 "unsafe_execution": bool(report.execution.get("unsafe", False)),
                 "stderr_preview": str(report.execution.get("stderr", ""))[:400],
+                **_manifest_provenance(payload),
             },
         )
         return self._result(result, payload)
