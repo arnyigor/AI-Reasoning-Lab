@@ -513,3 +513,79 @@ def test_prepared_defects_are_detected_on_manifest_cases(template_id, difficulty
     result = generator.verify(f"```python\n{broken}\n```", generated["expected_output"])
     assert result["status"] != STATUS_PASS, f"{template_id}: дефект не обнаружен"
     assert result["score"] < 1.0
+
+
+# --- Фаза 1: границы правил в prompt совпадают с эталоном -------------------
+
+
+def _replay(template_id: str, spec, ops):
+    return ReferenceOracle(get_template(template_id).reference_files(spec)).replay(ops)
+
+
+def test_scheduler_priority_range_matches_prompt():
+    from baselogic.tests.plugins.coding.contracts import Operation
+
+    spec, _ops, prompt = build_case_parts(PILOT_SEED, "scheduler", "L2", 4)
+    max_priority = spec.entities["max_priority"]
+    assert f"0..{max_priority}" in prompt
+    trace, error = _replay(
+        "scheduler",
+        spec,
+        [Operation(0, ("submit", "a", max_priority, 1)), Operation(1, ("submit", "b", max_priority + 1, 1))],
+    )
+    assert error is None
+    assert trace[0] == 1
+    assert trace[1] == "error"
+
+
+def test_booking_initial_and_boundary_rules_match_prompt():
+    from baselogic.tests.plugins.coding.contracts import Operation
+
+    spec, _ops, prompt = build_case_parts(PILOT_SEED, "booking", "L1", 0)
+    resource = spec.entities["resources"][0]
+    assert "start < 0" in prompt and "end <= start" in prompt
+    trace, error = _replay(
+        "booking",
+        spec,
+        [
+            Operation(0, ("book", resource, -1, 5, "u")),
+            Operation(1, ("book", resource, 5, 5, "u")),
+            Operation(2, ("schedule", resource)),
+        ],
+    )
+    assert error is None
+    assert trace[0] == "error" and trace[1] == "error"
+    assert trace[2] == [], "начальное состояние календаря должно быть пустым"
+
+
+def test_inventory_and_cart_boundaries_match_prompt():
+    from baselogic.tests.plugins.coding.contracts import Operation
+
+    spec, _ops, prompt = build_case_parts(PILOT_SEED, "inventory", "L1", 0)
+    sku = spec.entities["skus"][0]
+    assert "qty <= 0" in prompt and "unit_cost < 0" in prompt
+    trace, error = _replay(
+        "inventory",
+        spec,
+        [
+            Operation(0, ("receive", sku, 0, 1.0)),
+            Operation(1, ("receive", sku, 1, -0.5)),
+            Operation(2, ("receive", sku, 1, 0.0)),
+        ],
+    )
+    assert error is None
+    assert trace[0] == "error" and trace[1] == "error" and trace[2] == 1
+
+    cart_spec, _ops2, cart_prompt = build_case_parts(PILOT_SEED, "cart", "L1", 1)
+    assert "0..50" in cart_prompt
+    cart_trace, cart_error = _replay(
+        "cart",
+        cart_spec,
+        [
+            Operation(0, ("add", "a", 10.0, 1)),
+            Operation(1, ("coupon", 50)),
+            Operation(2, ("coupon", 51)),
+        ],
+    )
+    assert cart_error is None
+    assert cart_trace[1] == 50 and cart_trace[2] == "error"
