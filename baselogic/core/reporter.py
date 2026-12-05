@@ -9,6 +9,8 @@ from typing import Tuple, Dict, Any, Optional
 import numpy as np
 import pandas as pd
 
+from baselogic.core.generated_case import UNRATED_STATUSES
+
 log = logging.getLogger(__name__)
 
 
@@ -102,8 +104,27 @@ class Reporter:
             return pd.DataFrame()
 
         combined_data = pd.concat(all_data, ignore_index=True)
+        combined_data = self._exclude_unrated(combined_data)
         log.info("Всего записей для анализа: %d", len(combined_data))
         return combined_data
+
+    @staticmethod
+    def _exclude_unrated(data: pd.DataFrame) -> pd.DataFrame:
+        """
+        Убирает из рейтинга записи с инфраструктурными статусами (INFRA_ERROR,
+        NOT_VERIFIED): модель по ним не проверялась. Записи без колонки
+        verification_status (вся история до P1) остаются как есть.
+        """
+        if "verification_status" not in data.columns:
+            return data
+        unrated = data["verification_status"].isin(UNRATED_STATUSES)
+        if not bool(unrated.any()):
+            return data
+        log.info(
+            "Исключено из рейтинга записей с инфраструктурными статусами: %d",
+            int(unrated.sum()),
+        )
+        return data[~unrated].reset_index(drop=True)
 
     def _extract_system_info_summary(self) -> Dict[str, Any]:
         """ИСПРАВЛЕННОЕ извлечение сводки системной информации из результатов."""

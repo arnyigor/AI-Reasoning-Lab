@@ -546,6 +546,8 @@ class TestRunner:
                 llm_response, expected_output
             )
             is_correct = verification_result.get('is_correct', False)
+            verification_status = verification_result.get('status')
+            verification_score = verification_result.get('score')
 
             status = "✅ УСПЕХ" if is_correct else "❌ НЕУДАЧА"
             log.info(
@@ -577,6 +579,8 @@ class TestRunner:
                 ),
                 "expected_output": expected_output,
                 "is_correct": is_correct,
+                "verification_status": verification_status,
+                "score": verification_score,
                 "execution_time_ms": exec_time_ms,
                 "verification_details": verification_result.get(
                     'details', {}

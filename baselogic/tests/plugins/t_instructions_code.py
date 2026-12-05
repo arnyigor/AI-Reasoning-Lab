@@ -1,17 +1,25 @@
 import logging
-import os
 import random
 import re
-import subprocess
-import sys
-import tempfile
 from typing import Dict, Any, List, Optional
 from dataclasses import dataclass, field
 
+from baselogic.core.generated_case import VerificationResult
+from baselogic.core.isolated_runner import STATUS_OK, RunOutcome, run_code
 from baselogic.core.preflight import language_ready
 from baselogic.tests.abstract_test_generator import AbstractTestGenerator
 
 log = logging.getLogger(__name__)
+
+
+def _describe_outcome(outcome: RunOutcome) -> str:
+    """Короткое диагностическое описание результата исполнения."""
+    if outcome.is_ok():
+        return ""
+    detail = (outcome.stderr or outcome.stdout or outcome.message).strip()
+    if len(detail) > 400:
+        detail = detail[-400:]
+    return f"{outcome.status}: {detail}" if detail else outcome.status
 
 
 @dataclass
@@ -943,41 +951,37 @@ Convert to Pydantic v2 model with validation:
         # Без исполняемого теста успех не засчитывается: статический анализ
         # (подстроки + баланс скобок) доказывает только наличие текста в ответе.
         if not (task.test_mode == "execute" and task.test_code.strip()):
-            return {
-                "is_correct": False,
-                "details": {
-                    "status": "NOT_VERIFIED",
+            return VerificationResult.not_verified(
+                "Нет исполняемой проверки для задачи",
+                diagnostics={
                     "level": "no_executable_test",
                     "task_id": task.task_id,
-                    "error": "Нет исполняемой проверки для задачи",
                 },
-            }
+            ).to_verify_dict()
 
         # Извлекаем код
         code = self._extract_code(llm_output, task.language)
         if not code:
-            return {
-                "is_correct": False,
-                "details": {
+            return VerificationResult.failed(
+                "Code not found in response",
+                diagnostics={
                     "level": "extraction",
                     "task_id": task.task_id,
-                    "error": "Code not found in response",
-                    "raw_preview": llm_output[:300]
-                }
-            }
+                    "raw_preview": llm_output[:300],
+                },
+            ).to_verify_dict()
 
         # Проверка синтаксиса
         syntax_check = self._check_syntax(code, task.language)
         if not syntax_check["valid"]:
-            return {
-                "is_correct": False,
-                "details": {
+            return VerificationResult.failed(
+                syntax_check["error"],
+                diagnostics={
                     "level": "syntax",
                     "task_id": task.task_id,
-                    "error": syntax_check["error"],
-                    "code_preview": code[:500]
-                }
-            }
+                    "code_preview": code[:500],
+                },
+            ).to_verify_dict()
 
         # Структурная верификация
         errors = []
@@ -999,49 +1003,64 @@ Convert to Pydantic v2 model with validation:
         warnings.extend(struct_result.get("warnings", []))
 
         if errors:
-            return {
-                "is_correct": False,
-                "details": {
+            return VerificationResult.failed(
+                "; ".join(errors[:3]),
+                diagnostics={
                     "level": "structure",
                     "task_id": task.task_id,
                     "mode": task.mode,
                     "language": task.language,
                     "errors": errors,
                     "warnings": warnings,
-                    "code_preview": code[:500]
-                }
-            }
+                    "code_preview": code[:500],
+                },
+            ).to_verify_dict()
 
-        # Функциональные тесты
+        # Функциональные тесты (изолированный исполнитель)
         if task.test_mode == "execute" and task.test_code:
             func_result = self._run_functional_test(code, task)
-            if not func_result["success"]:
-                return {
-                    "is_correct": False,
-                    "details": {
-                        "level": "execution",
-                        "task_id": task.task_id,
-                        "mode": task.mode,
-                        "language": task.language,
-                        "errors": [f"Functional test failed: {func_result['error']}"],
-                        "warnings": warnings,
-                        "structure_ok": True,
-                        "code_preview": code[:300]
-                    }
-                }
+            outcome = func_result.get("outcome", {})
+            diagnostics = {
+                "level": "execution",
+                "task_id": task.task_id,
+                "mode": task.mode,
+                "language": task.language,
+                "warnings": warnings,
+                "structure_ok": True,
+                "code_preview": code[:300],
+                "execution_status": func_result.get("status"),
+                "stdout_preview": str(outcome.get("stdout", ""))[:300],
+                "stderr_preview": str(outcome.get("stderr", ""))[:500],
+                "duration_ms": outcome.get("duration_ms"),
+            }
 
-        return {
-            "is_correct": True,
-            "details": {
+            if func_result.get("environment_problem"):
+                # Окружение недоступно — это не провал модели.
+                return VerificationResult.infra_error(
+                    func_result.get("error", "окружение исполнения недоступно"),
+                    diagnostics=diagnostics,
+                ).to_verify_dict()
+
+            if not func_result["success"]:
+                diagnostics["errors"] = [
+                    f"Functional test failed: {func_result.get('error', '')}"
+                ]
+                return VerificationResult.failed(
+                    f"функциональный тест не пройден ({func_result.get('status')})",
+                    diagnostics=diagnostics,
+                ).to_verify_dict()
+
+        return VerificationResult.passed(
+            diagnostics={
                 "level": "full_success",
                 "task_id": task.task_id,
                 "mode": task.mode,
                 "language": task.language,
                 "errors": [],
                 "warnings": warnings,
-                "code_preview": "OK"
+                "code_preview": "OK",
             }
-        }
+        ).to_verify_dict()
 
     def _check_syntax(self, code: str, language: str) -> Dict[str, Any]:
         """Проверка синтаксиса."""
@@ -1238,84 +1257,44 @@ Convert to Pydantic v2 model with validation:
     # ФУНКЦИОНАЛЬНЫЕ ТЕСТЫ
     # ══════════════════════════════════════════════════════════════════════
 
+    # Языки, исполнение которых отдано общему изолированному исполнителю.
+    ISOLATED_LANGUAGES = {"python", "javascript", "typescript"}
+    EXEC_TIMEOUT_S = 10.0
+    EXEC_MEMORY_MB = 512
+    EXEC_MAX_OUTPUT_BYTES = 64 * 1024
+
     def _run_functional_test(self, code: str, task: CodeTask) -> Dict[str, Any]:
-        """Запуск функциональных тестов."""
-        lang = task.language
+        """Запуск функциональных тестов через изолированный исполнитель."""
+        if task.language in self.ISOLATED_LANGUAGES:
+            preamble = ""
+            if task.language == "python" and task.external_dependencies:
+                preamble = "import sys\nfrom unittest.mock import MagicMock, AsyncMock\n"
+                for dep in task.external_dependencies:
+                    preamble += f"sys.modules['{dep}'] = MagicMock()\n"
 
-        if lang == "python":
-            return self._run_python_test(code, task)
-        elif lang == "kotlin":
-            return self._run_kotlin_test(code, task)
-        elif lang in ("javascript", "typescript"):
-            return self._run_js_test(code, task)
-
-        return {"success": True, "warning": f"No runner for {lang}"}
-
-    def _run_python_test(self, code: str, task: CodeTask) -> Dict[str, Any]:
-        """Запуск Python с мокированием."""
-        mock_setup = ""
-        if task.external_dependencies:
-            mock_setup = "import sys\nfrom unittest.mock import MagicMock, AsyncMock\n"
-            for dep in task.external_dependencies:
-                mock_setup += f"sys.modules['{dep}'] = MagicMock()\n"
-            mock_setup += "\n"
-
-        test_code = task.test_code.replace("{CODE}", code)
-        full_code = f"{mock_setup}{code}\n\n# === TESTS ===\n{test_code}"
-
-        try:
-            namespace = {"__name__": "__main__"}
-            exec(compile(full_code, "<test>", "exec"), namespace)
-            return {"success": True}
-        except AssertionError as e:
-            return {"success": False, "error": f"Assertion failed: {e}"}
-        except Exception as e:
-            return {"success": False, "error": f"Runtime error: {e}"}
-
-    def _run_kotlin_test(self, code: str, task: CodeTask) -> Dict[str, Any]:
-        """Запуск Kotlin."""
-        if not task.test_code:
-            return {"success": True}
-
-        full_code = f"{code}\n\n{task.test_code}"
-        result = self.execute_kotlin_code(full_code)
-
-        if result.get("success"):
-            return {"success": True}
-        return {"success": False, "error": result.get("error", "Unknown error")}
-
-    def _run_js_test(self, code: str, task: CodeTask) -> Dict[str, Any]:
-        """Запуск JavaScript."""
-        if not task.test_code:
-            return {"success": True}
-
-        full_code = f"{code}\n\n{task.test_code}"
-        suffix = ".mjs"
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=suffix, delete=False, encoding="utf-8") as f:
-            f.write(full_code)
-            tmp_path = f.name
-
-        try:
-            result = subprocess.run(
-                ["node", tmp_path],
-                capture_output=True,
-                text=True,
-                timeout=10
+            outcome = run_code(
+                task.language,
+                code,
+                test_code=task.test_code.replace("{CODE}", code),
+                preamble=preamble,
+                timeout_s=self.EXEC_TIMEOUT_S,
+                memory_mb=self.EXEC_MEMORY_MB,
+                max_output_bytes=self.EXEC_MAX_OUTPUT_BYTES,
             )
+            return {
+                "success": outcome.is_ok(),
+                "status": outcome.status,
+                "environment_problem": outcome.is_environment_problem(),
+                "error": _describe_outcome(outcome),
+                "outcome": outcome.to_dict(),
+            }
 
-            if result.returncode != 0:
-                return {"success": False, "error": result.stderr[:500] or result.stdout[:500]}
-            return {"success": True}
-        except subprocess.TimeoutExpired:
-            return {"success": False, "error": "Timeout"}
-        except FileNotFoundError:
-            return {"success": False, "error": "Node.js not found"}
-        except Exception as e:
-            return {"success": False, "error": str(e)}
-        finally:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
+        return {
+            "success": False,
+            "status": "INFRA_ERROR",
+            "environment_problem": True,
+            "error": f"нет исполнителя для языка {task.language}",
+        }
 
     # ══════════════════════════════════════════════════════════════════════
     # ИЗВЛЕЧЕНИЕ КОДА
