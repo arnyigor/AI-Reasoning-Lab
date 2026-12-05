@@ -5,7 +5,7 @@ import math
 import re
 import time
 from pathlib import Path
-from typing import Tuple, Dict, Any, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -675,6 +675,105 @@ class Reporter:
         report_md += "**p95 латентность** - 95-й перцентиль времени отклика (95% запросов выполняются быстрее).\n\n"
         report_md += "**QPS** - приблизительная пропускная способность (запросов в секунду).\n\n"
 
+        coding_section = self._generate_coding_metrics()
+        if coding_section:
+            report_md += chr(10) + coding_section
+
+        return report_md
+
+    def _coding_metrics_tables(self) -> Optional[Dict[str, "pd.DataFrame"]]:
+        """
+        Считает таблицы метрик Coding Generator (без форматирования).
+
+        Возвращает None, если в данных нет записей с провенансом шаблона —
+        исторические прогоны остаются нетронутыми.
+        """
+        columns = set(self.all_results.columns)
+        required = {"template_id", "difficulty", "is_correct", "score", "model_name"}
+        if not required.issubset(columns):
+            return None
+        data = self.all_results[self.all_results["template_id"].notna()].copy()
+        if "verification_status" in data.columns:
+            data = data[data["verification_status"].isin({"PASS", "PARTIAL", "FAIL"})]
+        if data.empty:
+            return None
+
+        data["score"] = pd.to_numeric(data["score"], errors="coerce").fillna(0.0)
+        data["is_correct"] = data["is_correct"].astype(bool)
+        matrix_pairs = int(data.groupby(["template_id", "difficulty"]).ngroups) or 1
+        per_model_pairs = data.groupby("model_name").apply(
+            lambda group: group.groupby(["template_id", "difficulty"]).ngroups
+        )
+
+        def aggregate(keys):
+            return (
+                data.groupby(keys)
+                .agg(
+                    pass_rate=("is_correct", "mean"),
+                    mean_score=("score", "mean"),
+                    cases=("is_correct", "size"),
+                )
+                .reset_index()
+            )
+
+        tables: Dict[str, Any] = {
+            "matrix_pairs": matrix_pairs,
+            "overall": aggregate(["model_name"]).rename(columns={"model_name": "Модель"}),
+        }
+        tables["overall"]["Coverage"] = [
+            float(per_model_pairs.get(model, 0)) / matrix_pairs
+            for model in tables["overall"]["Модель"]
+        ]
+        for column, title in (
+            ("test_family", "Семейство"),
+            ("template_id", "Шаблон"),
+            ("difficulty", "Уровень сложности"),
+        ):
+            if column in data.columns and not data[column].isna().all():
+                tables[title] = aggregate(["model_name", column]).rename(
+                    columns={"model_name": "Модель", column: title}
+                )
+        return tables
+
+    def _generate_coding_metrics(self) -> str:
+        """Отдельный markdown-блок метрик Coding Generator (Фаза 5)."""
+        tables = self._coding_metrics_tables()
+        if tables is None:
+            return ""
+
+        def formatted(frame: pd.DataFrame) -> pd.DataFrame:
+            out = frame.copy()
+            out["Pass Rate"] = out["pass_rate"].map(lambda value: f"{value:.1%}")
+            out["Mean Functional Score"] = out["mean_score"].map(
+                lambda value: f"{value:.3f}"
+            )
+            out["Кейсов"] = out["cases"].astype(int)
+            if "Coverage" in out.columns:
+                out["Coverage"] = out["Coverage"].map(lambda value: f"{value:.0%}")
+            return out.drop(columns=["pass_rate", "mean_score", "cases"])
+
+        report_md = "## 🧩 Метрики Coding Generator" + chr(10) + chr(10)
+        report_md += (
+            "> _Только кейсы с провенансом шаблона (новые прогоны). "
+            "Pass Rate = доля полностью пройденных кейсов, "
+            "Mean Functional Score = средний функциональный балл (0..1), "
+            "Coverage = доля пар (шаблон, уровень) из данных. "
+            "Исторические записи без template_id в этот блок не входят._"
+            + chr(10) + chr(10)
+        )
+        report_md += self._to_markdown_table(formatted(tables["overall"]))
+        report_md += chr(10)
+        for title in ("Семейство", "Шаблон", "Уровень сложности"):
+            if title not in tables:
+                continue
+            report_md += chr(10) + f"### {title}" + chr(10) + chr(10)
+            report_md += self._to_markdown_table(formatted(tables[title]))
+            report_md += chr(10)
+        report_md += (
+            chr(10)
+            + f"> _Покрытие по матрице (шаблон, уровень): {tables['matrix_pairs']} пар в данных._"
+            + chr(10)
+        )
         return report_md
 
     def _generate_performance_summary(self) -> str:

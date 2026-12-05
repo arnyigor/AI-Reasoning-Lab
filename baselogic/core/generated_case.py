@@ -29,9 +29,13 @@ STATUS_PARTIAL = "PARTIAL"
 STATUS_FAIL = "FAIL"
 STATUS_NOT_VERIFIED = "NOT_VERIFIED"
 STATUS_INFRA_ERROR = "INFRA_ERROR"
+# Кейс сам оказался некорректным (например, упал эталон): это не вина модели.
+STATUS_INVALID_CASE = "INVALID_CASE"
 
 #: Статусы, которые означают "модель не проверялась" — в рейтинг не входят.
-UNRATED_STATUSES = frozenset({STATUS_NOT_VERIFIED, STATUS_INFRA_ERROR})
+UNRATED_STATUSES = frozenset(
+    {STATUS_NOT_VERIFIED, STATUS_INFRA_ERROR, STATUS_INVALID_CASE}
+)
 
 #: Все допустимые статусы проверки.
 VALID_STATUSES = frozenset(

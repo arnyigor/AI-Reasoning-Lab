@@ -551,6 +551,10 @@ class TestRunner:
             execution_backend = verification_result.get('execution_backend')
             isolation_level = verification_result.get('isolation_level')
             unsafe_execution = verification_result.get('unsafe_execution')
+            test_family = verification_result.get('test_family')
+            template_id = verification_result.get('template_id')
+            template_version = verification_result.get('template_version')
+            difficulty = verification_result.get('difficulty')
 
             status = "✅ УСПЕХ" if is_correct else "❌ НЕУДАЧА"
             log.info(
@@ -587,6 +591,10 @@ class TestRunner:
                 "execution_backend": execution_backend,
                 "isolation_level": isolation_level,
                 "unsafe_execution": unsafe_execution,
+                "test_family": test_family,
+                "template_id": template_id,
+                "template_version": template_version,
+                "difficulty": difficulty,
                 "execution_time_ms": exec_time_ms,
                 "verification_details": verification_result.get(
                     'details', {}

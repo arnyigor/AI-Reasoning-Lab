@@ -45,6 +45,43 @@ CREATE_SUSPENDED = 0x00000004
 _large = wintypes.LARGE_INTEGER if hasattr(wintypes, "LARGE_INTEGER") else ctypes.c_longlong
 
 
+if IS_SUPPORTED:
+    # Явные прототипы: без argtypes/restype ctypes угадывает типы, и на 64-битных
+    # HANDLE/указателях это даёт мусор вместо ошибки.
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+
+    _kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    _kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    _kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    _kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _kernel32.TerminateJobObject.restype = wintypes.BOOL
+    _kernel32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _kernel32.TerminateProcess.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+    _ntdll.NtResumeProcess.restype = ctypes.c_long
+
+
 class JobError(RuntimeError):
     """Не удалось создать job или привязать к нему процесс."""
 
@@ -100,9 +137,9 @@ class ProcessJob:
         if not IS_SUPPORTED:
             raise JobError("Job Objects доступны только на Windows")
         self.limits = limits
-        self._handle = ctypes.windll.kernel32.CreateJobObjectW(None, None)
+        self._handle = _kernel32.CreateJobObjectW(None, None)
         if not self._handle:
-            raise JobError(f"CreateJobObjectW: код {ctypes.GetLastError()}")
+            raise JobError(f"CreateJobObjectW: код {ctypes.get_last_error()}")
         self._apply_limits()
 
     def _apply_limits(self) -> None:
@@ -117,25 +154,25 @@ class ProcessJob:
         info.BasicLimitInformation.ActiveProcessLimit = int(self.limits.max_processes)
         info.ProcessMemoryLimit = memory_bytes
         info.JobMemoryLimit = memory_bytes
-        ok = ctypes.windll.kernel32.SetInformationJobObject(
+        ok = _kernel32.SetInformationJobObject(
             self._handle,
             _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
             ctypes.byref(info),
             ctypes.sizeof(info),
         )
         if not ok:
-            error = ctypes.GetLastError()
+            error = ctypes.get_last_error()
             self.close()
             raise JobError(f"SetInformationJobObject: код {error}")
 
     def assign(self, process_handle: int) -> None:
-        if not ctypes.windll.kernel32.AssignProcessToJobObject(self._handle, process_handle):
-            raise JobError(f"AssignProcessToJobObject: код {ctypes.GetLastError()}")
+        if not _kernel32.AssignProcessToJobObject(self._handle, process_handle):
+            raise JobError(f"AssignProcessToJobObject: код {ctypes.get_last_error()}")
 
     def terminate(self) -> None:
         """Атомарно убивает все процессы job."""
         if self._handle:
-            ctypes.windll.kernel32.TerminateJobObject(self._handle, 1)
+            _kernel32.TerminateJobObject(self._handle, 1)
 
     def peak_memory_mb(self) -> Optional[float]:
         """Пиковое потребление памяти job (по данным ядра, без опроса)."""
@@ -143,7 +180,7 @@ class ProcessJob:
             return None
         info = _ExtendedLimits()
         returned = wintypes.DWORD()
-        ok = ctypes.windll.kernel32.QueryInformationJobObject(
+        ok = _kernel32.QueryInformationJobObject(
             self._handle,
             _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
             ctypes.byref(info),
@@ -156,7 +193,7 @@ class ProcessJob:
 
     def close(self) -> None:
         if self._handle:
-            ctypes.windll.kernel32.CloseHandle(self._handle)
+            _kernel32.CloseHandle(self._handle)
             self._handle = None
 
     def __enter__(self) -> "ProcessJob":
@@ -168,17 +205,28 @@ class ProcessJob:
 
 
 def _open_process(pid: int) -> int:
-    handle = ctypes.windll.kernel32.OpenProcess(
+    handle = _kernel32.OpenProcess(
         _PROCESS_TERMINATE | _PROCESS_SET_QUOTA | _PROCESS_SUSPEND_RESUME, False, pid
     )
     if not handle:
-        raise JobError(f"OpenProcess({pid}): код {ctypes.GetLastError()}")
+        raise JobError(f"OpenProcess({pid}): код {ctypes.get_last_error()}")
     return handle
+
+
+def _terminate_process(pid: int) -> None:
+    """Убивает конкретный процесс, даже если он не попал в job."""
+    handle = _kernel32.OpenProcess(_PROCESS_TERMINATE, False, pid)
+    if not handle:
+        return
+    try:
+        _kernel32.TerminateProcess(handle, 1)
+    finally:
+        _kernel32.CloseHandle(handle)
 
 
 def _resume_process(process_handle: int) -> None:
     # NtResumeProcess снимает заморозку со всех потоков процесса.
-    status = ctypes.windll.ntdll.NtResumeProcess(process_handle)
+    status = _ntdll.NtResumeProcess(process_handle)
     if status != 0:
         raise JobError(f"NtResumeProcess: статус 0x{status & 0xFFFFFFFF:08x}")
 
@@ -195,16 +243,26 @@ def popen_in_job(cmd: List[str], limits: JobLimits, **kwargs) -> Tuple[subproces
     job = ProcessJob(limits)
     flags = int(kwargs.pop("creationflags", 0)) | CREATE_SUSPENDED
     process_handle = None
+    proc = None
     try:
         proc = subprocess.Popen(cmd, creationflags=flags, **kwargs)  # noqa: S603
         process_handle = _open_process(proc.pid)
         job.assign(process_handle)
         _resume_process(process_handle)
         return proc, job
-    except (OSError, JobError):
+    except (OSError, JobError, BaseException):
+        # TerminateJobObject не достанет процесс, который не успел попасть в job,
+        # поэтому приостановленный процесс убивается отдельно — иначе он останется
+        # висеть навсегда (заморожен и без лимитов).
+        if proc is not None:
+            _terminate_process(proc.pid)
+            try:
+                proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001 — процесс мог уже умереть
+                pass
         job.terminate()
         job.close()
         raise
     finally:
         if process_handle:
-            ctypes.windll.kernel32.CloseHandle(process_handle)
+            _kernel32.CloseHandle(process_handle)

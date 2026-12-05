@@ -1,332 +1,321 @@
 """
-Единый генератор задач категории «программирование» (P2, первый срез).
+Единый генератор задач категории «программирование» (P2.1).
 
-Публичный генератор один — `CodingTaskGenerator`. Внутри — семейства задач;
-сейчас реализовано и проверено только ``application`` (генеративный Application
-Benchmark). Остальные семейства из плана (Algorithm, Component, Repository Edit,
-Bug Fix, Refactoring, Concurrency, Test Generation) ещё не реализованы и не
-выдаются за готовые.
+Публичный генератор один — ``CodingTaskGenerator``. Внутри — семейства и шаблоны
+из ``coding/templates.py``; отдельными плагинами они не регистрируются.
 
-Как устроен Application Benchmark:
+Семейства:
 
-* сценарий (последовательность операций над состоянием) генерируется
-  детерминированно из seed и индекса кейса;
-* эталонная реализация живёт на хосте и не покидает его;
-* проверка идёт через внешний доверенный валидатор (``validated_execution``):
-  исполняемая среда получает только операции, сравнение и score считаются на
-  хосте. Модель не может ни увидеть ожидаемые значения, ни подделать вердикт.
+* ``component`` — ``cart`` (L1): корзина покупок.
+* ``application`` — ``inventory``, ``scheduler``, ``booking`` (L1–L3): сервисы с
+  состоянием, многофайловым решением и персистентностью на L3.
+
+Кейс строится детерминированно: seed и индекс кейса задают спецификацию (правила,
+варианты бизнес-логики) и сценарий операций. Эталонные значения считаются на
+хосте доверенным валидатором — модель их не видит.
 """
 
 from __future__ import annotations
 
-import logging
 import random
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from baselogic.core.generated_case import (
-    CASE_SCHEMA_VERSION,
+    STATUS_FAIL,
     STATUS_INFRA_ERROR,
-    GeneratedCase,
+    STATUS_INVALID_CASE,
+    STATUS_NOT_VERIFIED,
     VerificationResult,
+    derive_seed,
 )
 from baselogic.core.validated_execution import run_validated_python
 from baselogic.tests.abstract_test_generator import AbstractTestGenerator
+from baselogic.tests.plugins.coding.contracts import (
+    DIFFICULTIES,
+    Invariant,
+    Operation,
+    ProblemSpecification,
+    PromptBuilder,
+    ReferenceOracle,
+    ScoringPolicy,
+    files_from_answer,
+)
+from baselogic.tests.plugins.coding.templates import (
+    MATRIX,
+    TEMPLATES,
+    get_template,
+)
 
-log = logging.getLogger(__name__)
+GENERATOR_VERSION = "2.1.0"
 
-GENERATOR_VERSION = "0.1.0"
-FUNCTION_NAME = "solve"
-
-# Эталонная реализация — единственный источник истины: этот же текст
-# используется как эталон на хосте и как «правильный ответ» в тестах.
-REFERENCE_SOURCE = '''
-class _Cart:
-    def __init__(self):
-        self.items = {}
-        self.discount_percent = 0
-
-    def _line_total(self, sku):
-        item = self.items.get(sku)
-        return 0.0 if item is None else round(item["price"] * item["qty"], 2)
-
-    def add(self, sku, price, qty):
-        price = float(price)
-        qty = int(qty)
-        if qty <= 0 or price < 0:
-            return "error"
-        current = self.items.get(sku)
-        if current is None:
-            self.items[sku] = {"price": price, "qty": qty}
-        else:
-            current["price"] = price
-            current["qty"] += qty
-        return self.items[sku]["qty"]
-
-    def remove(self, sku, qty):
-        qty = int(qty)
-        if qty <= 0:
-            return "error"
-        current = self.items.get(sku)
-        if current is None:
-            return "error"
-        current["qty"] = max(0, current["qty"] - qty)
-        remaining = current["qty"]
-        if remaining == 0:
-            del self.items[sku]
-        return remaining
-
-    def total(self):
-        return round(sum(self._line_total(sku) for sku in self.items), 2)
-
-    def coupon(self, percent):
-        percent = int(percent)
-        if percent < 0 or percent > 50:
-            return "error"
-        self.discount_percent = percent
-        return self.discount_percent
-
-    def checkout(self):
-        subtotal = self.total()
-        discount = round(subtotal * self.discount_percent / 100, 2)
-        result = {
-            "subtotal": subtotal,
-            "discount": discount,
-            "total": round(subtotal - discount, 2),
-            "items": sum(item["qty"] for item in self.items.values()),
-        }
-        self.items = {}
-        self.discount_percent = 0
-        return result
+_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 
 
-_cart = _Cart()
-
-
-def solve(command, *args):
-    handler = getattr(_cart, command, None)
-    if handler is None:
-        return "error"
-    return handler(*args)
-'''
-
-COMMANDS = {
-    "add": "add(sku, price, qty) -> новое количество sku; при повторе цена заменяется, количество складывается; qty <= 0 или price < 0 -> 'error'",
-    "remove": "remove(sku, qty) -> оставшееся количество; отсутствующий sku или qty <= 0 -> 'error'; при нуле товар удаляется",
-    "total": "total() -> сумма price*qty по корзине (round до 2 знаков)",
-    "coupon": "coupon(percent) -> текущая скидка; допустимо 0..50, иначе 'error'",
-    "checkout": "checkout() -> {'subtotal','discount','total','items'}, затем очистка корзины и скидки",
-}
-
-_PROMPT_TEMPLATE = """\
-Реализуй сервис корзины интернет-магазина на Python.
-
-Интерфейс (ровно один модуль, без внешних зависимостей):
-
-```python
-def solve(command, *args):
-    ...
-```
-
-Команды и точная семантика:
-
-{commands}
-
-Правила:
-- состояние хранится в модуле между вызовами solve (каждый кейс — новый процесс);
-- КАЖДАЯ команда возвращает значение (нет «void»-команд): неверные аргументы
-  возвращают строку "error", а не исключение;
-- деньги округляются до 2 знаков (round(x, 2));
-- ответ — только блок кода Python, без объяснений.
-
-Пример: add('a', 10.0, 2) -> 2, total() -> 20.0, coupon(10) -> 10,
-checkout() -> {{'subtotal': 20.0, 'discount': 2.0, 'total': 18.0, 'items': 2}}.
-"""
-
-
-def _build_oracle() -> Dict[str, Any]:
-    """Загружает эталонную реализацию в изолированное пространство имён (хост-сторона)."""
-    namespace: Dict[str, Any] = {}
-    exec(compile(REFERENCE_SOURCE, "<reference>", "exec"), namespace)  # noqa: S102 — наш собственный код
-    return namespace
-
-
-_ORACLE_NAMESPACE = _build_oracle()
-
-
-def _generate_ops(rng: random.Random, size: int = 12) -> List[Dict[str, Any]]:
-    skus = ["apple", "pear", "melon", "kiwi"]
-    ops: List[Dict[str, Any]] = []
-    for index in range(size):
-        choice = rng.random()
-        if choice < 0.45:
-            ops.append(
-                {
-                    "op_id": index,
-                    "args": [
-                        "add",
-                        rng.choice(skus),
-                        round(rng.uniform(1, 50), 2),
-                        rng.randint(1, 4),
-                    ],
-                }
-            )
-        elif choice < 0.62:
-            ops.append(
-                {"op_id": index, "args": ["remove", rng.choice(skus), rng.randint(-1, 3)]}
-            )
-        elif choice < 0.72:
-            ops.append({"op_id": index, "args": ["coupon", rng.choice([0, 5, 10, 25, 60, -5])]})
-        elif choice < 0.86:
-            ops.append({"op_id": index, "args": ["total"]})
-        elif choice < 0.96:
-            ops.append({"op_id": index, "args": ["checkout"]})
-        else:
-            ops.append({"op_id": index, "args": ["unknown_command"]})
-    if not any(op["args"][0] == "checkout" for op in ops):
-        ops[-1] = {"op_id": len(ops) - 1, "args": ["checkout"]}
-    return ops
-
-
-class _ReplayOracle:
-    """Эталон: воспроизводит сценарий и знает ожидаемый результат каждого шага."""
-
-    def __init__(self) -> None:
-        self._reset()
-
-    def _reset(self) -> None:
-        self._namespace = _build_oracle()
-        self._solve = self._namespace["solve"]
-        self._cache: Dict[int, Any] = {}
-
-    def replay(self, ops: List[Dict[str, Any]]) -> Dict[int, Any]:
-        self._reset()
-        for op in ops:
-            args = list(op.get("args") or [])
-            try:
-                self._cache[op["op_id"]] = self._solve(*args) if args else "error"
-            except Exception as exc:  # эталон не должен падать; фиксируем как данные
-                self._cache[op["op_id"]] = f"oracle error: {type(exc).__name__}: {exc}"
-        return self._cache
-
-
-_CODE_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
-
-
-def _extract_python_code(llm_output: str) -> str:
-    if not llm_output:
-        return ""
-    cleaned = self_cleanup(llm_output)
-    matches = _CODE_FENCE_RE.findall(cleaned)
+def _strip_fences(text: str) -> str:
+    matches = _FENCE_RE.findall(text or "")
     if matches:
-        return max(matches, key=len).strip()
-    if "def solve(" in cleaned:
-        return cleaned.strip()
-    return ""
+        return "\n".join(block.strip("\n") for block in matches)
+    return (text or "").strip()
 
 
-def self_cleanup(text: str) -> str:
-    """Убирает think-блоки и markdown-обёртки (без зависимости от инстанса)."""
-    cleaned = re.sub(r"<think\b[^>]*>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    cleaned = re.sub(r"<thinking\b[^>]*>.*?</thinking>", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
-    return cleaned
+def _spec_to_dict(spec: ProblemSpecification) -> Dict[str, Any]:
+    return {
+        "template_id": spec.template_id,
+        "template_version": spec.template_version,
+        "family": spec.family,
+        "difficulty": spec.difficulty,
+        "title": spec.title,
+        "interface": spec.interface,
+        "rules": dict(spec.rules),
+        "edge_rules": list(spec.edge_rules),
+        "entities": dict(spec.entities),
+        "requires_multi_file": spec.requires_multi_file,
+        "requires_persistence": spec.requires_persistence,
+        "state_file": spec.state_file,
+        "func_name": spec.func_name,
+    }
+
+
+def _spec_from_dict(payload: Dict[str, Any]) -> ProblemSpecification:
+    return ProblemSpecification(
+        template_id=payload["template_id"],
+        template_version=payload["template_version"],
+        family=payload["family"],
+        difficulty=payload["difficulty"],
+        title=payload.get("title", ""),
+        interface=payload.get("interface", ""),
+        rules=payload.get("rules", {}),
+        edge_rules=tuple(payload.get("edge_rules", ())),
+        entities=payload.get("entities", {}),
+        requires_multi_file=bool(payload.get("requires_multi_file")),
+        requires_persistence=bool(payload.get("requires_persistence")),
+        state_file=payload.get("state_file", "state.json"),
+        func_name=payload.get("func_name", "solve"),
+    )
+
+
+def _ops_from_payload(ops: Sequence[Dict[str, Any]]) -> List[Operation]:
+    return [
+        Operation(
+            op_id=int(op["op_id"]),
+            args=tuple(op.get("args", ())),
+            kind=op.get("kind", "random"),
+        )
+        for op in ops
+    ]
 
 
 class CodingTaskGenerator(AbstractTestGenerator):
-    """
-    Один публичный генератор для категории «программирование».
+    """Один публичный генератор задач программирования."""
 
-    Реализованное семейство: ``application`` (генеративный Application Benchmark
-    с эталонной реализацией и автоматически генерируемыми операциями-проверками).
-    """
-
-    IMPLEMENTED_FAMILIES = ("application",)
-
-    def __init__(self, test_id: str = "t_coding", seed: Optional[int] = None, family: str = "application"):
+    def __init__(
+        self,
+        test_id: str = "t_coding",
+        seed: Optional[int] = None,
+        *,
+        template_id: Optional[str] = None,
+        difficulty: Optional[str] = None,
+        family: Optional[str] = None,
+    ):
         super().__init__(test_id, seed=seed)
-        if family not in self.IMPLEMENTED_FAMILIES:
+        self.prompt_builder = PromptBuilder()
+        self.scoring = ScoringPolicy()
+        self.plan: Tuple[Tuple[str, str], ...] = self._build_plan(
+            template_id=template_id, difficulty=difficulty, family=family
+        )
+
+    def _build_plan(
+        self,
+        *,
+        template_id: Optional[str],
+        difficulty: Optional[str],
+        family: Optional[str],
+    ) -> Tuple[Tuple[str, str], ...]:
+        if template_id is not None:
+            get_template(template_id)  # неизвестный шаблон — явная ошибка
+            levels = (difficulty,) if difficulty else \
+                tuple(level for tid, level in MATRIX if tid == template_id)
+            return tuple((template_id, level) for level in levels)
+        if difficulty is not None and difficulty not in DIFFICULTIES:
+            raise ValueError(f"неизвестный уровень сложности: {difficulty}")
+        plan = [
+            (tid, level)
+            for tid, level in MATRIX
+            if (family is None or TEMPLATES[tid].family == family)
+            and (difficulty is None or level == difficulty)
+        ]
+        if not plan:
             raise ValueError(
-                f"семейство {family!r} ещё не реализовано; доступно: {self.IMPLEMENTED_FAMILIES}"
+                f"нет шаблонов под условия family={family!r}, difficulty={difficulty!r}"
             )
-        self.family = family
+        return tuple(plan)
+
+    # --- генерация ---------------------------------------------------------
 
     def generate(self) -> Dict[str, Any]:
+        template_id, difficulty = self.plan[self._case_index % len(self.plan)]
         case_index = self._case_index
         self._case_index += 1
-        seed_case = GeneratedCase.create(
-            task_id=f"{self.test_id}_{self.family}",
-            generator_version=GENERATOR_VERSION,
-            base_seed=self.seed,
-            case_index=case_index,
-            language="python",
-            prompt="",
-            expected={},
-            metadata={"family": self.family},
+
+        template = get_template(template_id)
+        spec_seed = derive_seed(self.seed, GENERATOR_VERSION, template_id, difficulty, case_index)
+        spec = template.build_spec(random.Random(spec_seed), difficulty)
+        scenario_seed = derive_seed(spec_seed, "scenario")
+        ops = template.build_scenario(
+            spec, random.Random(scenario_seed), template.scenario_size(difficulty)
         )
-        rng = random.Random(seed_case.seed)
-        ops = _generate_ops(rng)
-        case = GeneratedCase.create(
-            task_id=f"{self.test_id}_{self.family}",
-            generator_version=GENERATOR_VERSION,
-            base_seed=self.seed,
-            case_index=case_index,
-            language="python",
-            prompt=self._build_prompt(),
-            expected={"ops": ops},
-            metadata={"family": self.family, "schema_version": CASE_SCHEMA_VERSION},
-        )
+        prompt = self.prompt_builder.build(spec)
+        spec_dict = _spec_to_dict(spec)
+
         return {
-            "prompt": case.prompt,
-            "expected_output": {"case": case.to_dict(), "ops": ops},
+            "prompt": prompt,
+            "expected_output": {
+                "template_id": template_id,
+                "template_version": spec.template_version,
+                "family": spec.family,
+                "difficulty": difficulty,
+                "seed": self.seed,
+                "case_index": case_index,
+                "spec": spec_dict,
+                "spec_fingerprint": spec.fingerprint(),
+                "ops": [op.to_payload() for op in ops],
+            },
         }
 
-    def _build_prompt(self) -> str:
-        commands = "\n".join(f"- {text}" for text in COMMANDS.values())
-        return _PROMPT_TEMPLATE.format(commands=commands)
+    # --- проверка ----------------------------------------------------------
 
     def verify(self, llm_output: str, expected_output: Any) -> Dict[str, Any]:
         payload = expected_output or {}
-        ops = payload.get("ops") or []
-        case_meta = (payload.get("case") or {}).get("metadata", {})
+        try:
+            spec = _spec_from_dict(payload["spec"])
+            ops = _ops_from_payload(payload["ops"])
+        except Exception as exc:  # noqa: BLE001 — повреждённый кейс, не вина модели
+            return self._result(
+                VerificationResult.not_verified(
+                    f"кейс повреждён: {exc}", diagnostics={"level": "case"}
+                ),
+                payload,
+            )
 
-        code = _extract_python_code(llm_output)
-        if not code:
-            return VerificationResult.failed(
-                "код не найден в ответе",
-                diagnostics={
-                    "validator": "jsonl_reference",
-                    "family": case_meta.get("family"),
-                    "raw_preview": (llm_output or "")[:300],
-                },
-            ).to_verify_dict()
+        template = get_template(spec.template_id)
+        expected_trace, oracle_error = self._expected_trace(template, spec, ops)
+        if oracle_error is not None:
+            return self._result(
+                VerificationResult(
+                    status=STATUS_INVALID_CASE,
+                    score=0.0,
+                    diagnostics={"level": "oracle", "reason": f"эталон не воспроизводится: {oracle_error}"},
+                ),
+                payload,
+            )
+        invariant_problem = self._check_invariants(template, spec, ops, expected_trace)
+        if invariant_problem is not None:
+            return self._result(
+                VerificationResult(
+                    status=STATUS_INVALID_CASE,
+                    score=0.0,
+                    diagnostics={
+                        "level": "invariant",
+                        "reason": f"эталон нарушает инвариант: {invariant_problem}",
+                    },
+                ),
+                payload,
+            )
 
-        oracle = _ReplayOracle()
-        expected = oracle.replay(ops)
+        files = files_from_answer(_strip_fences(llm_output), spec)
+        if files is None:
+            reason = (
+                "требуется многофайловое решение (маркеры # === FILE: ... ===)"
+                if spec.requires_multi_file
+                else "не удалось извлечь код из ответа"
+            )
+            return self._result(
+                VerificationResult.failed(reason, diagnostics={"level": "extraction"}),
+                payload,
+            )
 
-        # Валидатору нужен эталон по одной операции: берём предвычисленный шаг.
         report = run_validated_python(
-            code,
-            ops,
-            lambda op: expected[op["op_id"]],
-            func_name=FUNCTION_NAME,
+            code="",
+            ops=[op.to_payload() for op in ops],
+            oracle=lambda op: expected_trace[op["op_id"]],
+            files=files,
+            func_name=spec.func_name,
+            timeout_s=45.0 if spec.requires_persistence else 30.0,
+            memory_mb=512,
+            persist_batches=2 if spec.requires_persistence else 1,
+        )
+
+        if report.status in (STATUS_INFRA_ERROR, STATUS_INVALID_CASE):
+            return self._result(
+                VerificationResult(
+                    status=report.status,
+                    score=0.0,
+                    diagnostics={
+                        **report.execution,
+                        "level": "execution",
+                        "validator_status": report.status,
+                        "execution_status": report.execution.get("status"),
+                    },
+                ),
+                payload,
+            )
+
+        failed_ids = [
+            mismatch["op_id"]
+            for mismatch in report.mismatches
+            if isinstance(mismatch.get("op_id"), int)
+        ]
+        execution_ok = report.execution.get("status") == "OK"
+        status, score = self.scoring.compute(
+            ops, failed_ids, str(report.execution.get("status")), execution_ok
         )
         result = VerificationResult(
-            status=report.status if report.status != STATUS_INFRA_ERROR else STATUS_INFRA_ERROR,
-            score=report.score,
+            status=status,
+            score=score,
             checks=[
                 {"check": "ops_total", "value": report.total},
                 {"check": "ops_passed", "value": report.passed},
+                {"check": "runtime_status", "value": report.execution.get("status")},
             ],
             diagnostics={
-                "validator": "jsonl_reference",
-                "family": case_meta.get("family"),
-                "case_id": (payload.get("case") or {}).get("case_id"),
+                "level": "functional",
                 "mismatches": report.mismatches[:10],
+                "anomalies": report.diagnostics.get("anomalies", {}),
                 "execution_status": report.execution.get("status"),
                 "execution_backend": report.execution.get("backend"),
                 "isolation_level": report.execution.get("isolation"),
                 "unsafe_execution": bool(report.execution.get("unsafe", False)),
-                "stderr_preview": str(report.execution.get("stderr", ""))[:500],
+                "stderr_preview": str(report.execution.get("stderr", ""))[:400],
             },
         )
-        return result.to_verify_dict()
+        return self._result(result, payload)
+
+    # --- помощники ---------------------------------------------------------
+
+    def _expected_trace(self, template, spec, ops):
+        oracle = ReferenceOracle(template.reference_files(spec), func_name=spec.func_name)
+        return oracle.replay(ops)
+
+    @staticmethod
+    def _check_invariants(template, spec, ops, trace) -> Optional[str]:
+        for invariant in template.invariants(spec):
+            problem = invariant.check(trace, ops, spec)
+            if problem:
+                return f"{invariant.name}: {problem}"
+        return None
+
+    @staticmethod
+    def _result(result: VerificationResult, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Единый формат ответа с провенансом задачи (family/template/level)."""
+        data = result.to_verify_dict()
+        provenance = {
+            "test_family": payload.get("family"),
+            "template_id": payload.get("template_id"),
+            "template_version": payload.get("template_version"),
+            "difficulty": payload.get("difficulty"),
+            "generator_version": GENERATOR_VERSION,
+        }
+        data.update(provenance)
+        data["details"].update(provenance)
+        return data

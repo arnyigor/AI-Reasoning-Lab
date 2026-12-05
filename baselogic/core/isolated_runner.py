@@ -52,6 +52,8 @@ from baselogic.core.execution_backends import (
 DEFAULT_TIMEOUT_S = 20.0
 DEFAULT_MEMORY_MB = 512
 DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024
+#: Предел размера одного собираемого артефакта (results.jsonl и т.п.).
+MAX_ARTIFACT_BYTES = 256 * 1024
 DEFAULT_MAX_PROCESSES = 32
 DEFAULT_CPUS = 1.0
 
@@ -510,13 +512,23 @@ def _write(path: Path, text: str) -> None:
 
 
 def _collect(workdir: str, names: Sequence[str]) -> Dict[str, str]:
-    """Читает перечисленные файлы из рабочего каталога до его удаления."""
+    """
+    Читает перечисленные файлы из рабочего каталога до его удаления.
+
+    Размер каждого артефакта ограничен: код модели может писать произвольно
+    много, а артефакты уходят в отчёт и в память процесса.
+    """
     collected: Dict[str, str] = {}
     for name in names:
         path = Path(workdir) / name
         try:
-            if path.is_file():
-                collected[name] = path.read_text(encoding="utf-8", errors="replace")
+            if not path.is_file():
+                continue
+            with path.open("rb") as handle:
+                data = handle.read(MAX_ARTIFACT_BYTES + 1)
+            truncated = len(data) > MAX_ARTIFACT_BYTES
+            text = data[:MAX_ARTIFACT_BYTES].decode("utf-8", errors="replace")
+            collected[name] = text + ("<truncated>" if truncated else "")
         except OSError:
             continue
     return collected
