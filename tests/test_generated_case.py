@@ -203,15 +203,23 @@ def test_historical_results_are_loaded_unchanged():
         pytest.skip("нет каталога с историческими результатами")
 
     expected = 0
+    eliminated = 0
     for path in sorted(results_dir.glob("*.json")):
         try:
             frame = pd.read_json(path)
         except Exception:
             continue  # пустой/битый файл истории — так же игнорируется Reporter'ом
         expected += len(frame)
+        # записи с инфраструктурными статусами и небезопасным исполнением
+        # Reporter исключает из рейтинга — это ожидаемое поведение, а не потеря
+        if "verification_status" in frame.columns:
+            eliminated += int(frame["verification_status"].isin(UNRATED_STATUSES).sum())
+        if "unsafe_execution" in frame.columns:
+            unsafe = frame["unsafe_execution"].fillna(False).astype(bool)
+            eliminated += int(unsafe.sum())
 
     loaded = Reporter(results_dir)._load_all_results()
-    assert len(loaded) == expected
+    assert len(loaded) == expected - eliminated
     assert expected > 0
     # ни одна историческая запись не отброшена фильтром статусов
     if "verification_status" in loaded.columns:

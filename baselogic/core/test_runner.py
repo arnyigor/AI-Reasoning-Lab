@@ -542,9 +542,25 @@ class TestRunner:
             performance_metrics['total_latency_ms'] = exec_time_ms
             performance_metrics['peak_ram_increment_mb'] = ram_usage_mb
 
-            verification_result = generator_instance.verify(
-                llm_response, expected_output
-            )
+            # Ошибка транспорта/провайдера — это не провал модели. Раньше такие
+            # кейсы записывались как FAIL, потому что клиент возвращал пустой
+            # ответ с пометкой error в метриках.
+            transport_error = performance_metrics.get("error")
+            if transport_error:
+                log.error("      ❌ Ошибка LLM-транспорта: %s", transport_error)
+                verification_result = {
+                    "is_correct": False,
+                    "score": 0.0,
+                    "status": "INFRA_ERROR",
+                    "details": {
+                        "level": "llm_transport",
+                        "error": str(transport_error)[:300],
+                    },
+                }
+            else:
+                verification_result = generator_instance.verify(
+                    llm_response, expected_output
+                )
             is_correct = verification_result.get('is_correct', False)
             verification_status = verification_result.get('status')
             verification_score = verification_result.get('score')
