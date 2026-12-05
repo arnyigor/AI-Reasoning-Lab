@@ -548,6 +548,9 @@ class TestRunner:
             is_correct = verification_result.get('is_correct', False)
             verification_status = verification_result.get('status')
             verification_score = verification_result.get('score')
+            execution_backend = verification_result.get('execution_backend')
+            isolation_level = verification_result.get('isolation_level')
+            unsafe_execution = verification_result.get('unsafe_execution')
 
             status = "✅ УСПЕХ" if is_correct else "❌ НЕУДАЧА"
             log.info(
@@ -581,6 +584,9 @@ class TestRunner:
                 "is_correct": is_correct,
                 "verification_status": verification_status,
                 "score": verification_score,
+                "execution_backend": execution_backend,
+                "isolation_level": isolation_level,
+                "unsafe_execution": unsafe_execution,
                 "execution_time_ms": exec_time_ms,
                 "verification_details": verification_result.get(
                     'details', {}

@@ -239,6 +239,10 @@ class VerificationResult:
         """
         Словарь в формате, который уже понимает TestRunner:
         ``is_correct`` для обратной совместимости плюс ``status`` и ``score``.
+
+        Поля исполнения (``execution_backend``, ``isolation_level``,
+        ``unsafe_execution``) поднимаются на верхний уровень, чтобы TestRunner и
+        Reporter видели их без разбора diagnostics.
         """
         details: Dict[str, Any] = {"status": self.status, "checks": self.checks}
         details.update(self.diagnostics)
@@ -249,6 +253,9 @@ class VerificationResult:
             "score": self.score,
             "status": self.status,
             "details": details,
+            "execution_backend": self.diagnostics.get("execution_backend"),
+            "isolation_level": self.diagnostics.get("isolation_level"),
+            "unsafe_execution": bool(self.diagnostics.get("unsafe_execution", False)),
         }
 
     def to_dict(self) -> Dict[str, Any]:

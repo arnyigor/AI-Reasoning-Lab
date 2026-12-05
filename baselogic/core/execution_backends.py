@@ -26,6 +26,9 @@ BACKEND_PROCESS = "process"
 
 ISOLATION_OS_CONTAINER = "os-container"
 ISOLATION_PROCESS_GUARD = "process-guard"
+# Windows Job Objects: ядровые лимиты памяти/процессов и атомарное убийство дерева.
+# Это не песочница (файлы и сеть доступны), но лимиты жёсткие.
+ISOLATION_JOB_OBJECT = "job-object"
 
 # Явный opt-in для запуска недоверенного кода без контейнера (dev/diagnostics).
 ALLOW_PROCESS_ENV = "BC_ALLOW_UNSAFE_EXECUTION"
@@ -100,12 +103,25 @@ def _run_cli(cli: str, args: List[str], timeout: float = 60.0) -> Tuple[int, str
 
 
 def probe_process() -> BackendProbe:
+    """Нативный backend. Не песочница: только лимиты и очистка окружения."""
+    job_objects = False
+    try:  # локальный импорт: win_job использует ctypes.windll
+        from baselogic.core import win_job
+
+        job_objects = win_job.IS_SUPPORTED
+    except Exception:  # pragma: no cover — зависит от платформы
+        job_objects = False
     return BackendProbe(
         name=BACKEND_PROCESS,
         available=True,
-        isolation=ISOLATION_PROCESS_GUARD,
+        isolation=ISOLATION_JOB_OBJECT if job_objects else ISOLATION_PROCESS_GUARD,
         trusted_only=True,
-        reason="локальный процесс: изоляция только best-effort (guard + очистка env)",
+        reason=(
+            "локальный процесс с жёсткими лимитами Job Object; не песочница "
+            "(файлы и сеть доступны)"
+            if job_objects
+            else "локальный процесс: только best-effort guard и очистка env"
+        ),
     )
 
 

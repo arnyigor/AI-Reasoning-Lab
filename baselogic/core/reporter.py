@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import math
 import re
 import time
@@ -118,13 +119,35 @@ class Reporter:
         if "verification_status" not in data.columns:
             return data
         unrated = data["verification_status"].isin(UNRATED_STATUSES)
-        if not bool(unrated.any()):
-            return data
-        log.info(
-            "Исключено из рейтинга записей с инфраструктурными статусами: %d",
-            int(unrated.sum()),
+        unsafe = (
+            data["unsafe_execution"].fillna(False).astype(bool)
+            if "unsafe_execution" in data.columns
+            else pd.Series(False, index=data.index)
         )
-        return data[~unrated].reset_index(drop=True)
+        if bool(unsafe.any()) and os.environ.get("BC_RATING_INCLUDE_NATIVE", "").strip() in {
+            "1",
+            "true",
+            "yes",
+        }:
+            log.warning(
+                "BC_RATING_INCLUDE_NATIVE=1: записи с небезопасным (нативным) "
+                "исполнением включены в рейтинг (%d шт.)",
+                int(unsafe.sum()),
+            )
+            unsafe = pd.Series(False, index=data.index)
+        if not bool(unrated.any()) and not bool(unsafe.any()):
+            return data
+        if bool(unsafe.any()):
+            log.info(
+                "Исключено из рейтинга записей с небезопасным исполнением: %d",
+                int(unsafe.sum()),
+            )
+        if bool(unrated.any()):
+            log.info(
+                "Исключено из рейтинга записей с инфраструктурными статусами: %d",
+                int(unrated.sum()),
+            )
+        return data[~(unrated | unsafe)].reset_index(drop=True)
 
     def _extract_system_info_summary(self) -> Dict[str, Any]:
         """ИСПРАВЛЕННОЕ извлечение сводки системной информации из результатов."""

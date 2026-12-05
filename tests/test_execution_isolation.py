@@ -177,7 +177,9 @@ def test_javascript_cannot_forge_success():
 def test_hard_memory_limit():
     outcome = run_code("python", "block = bytearray(400 * 1024 * 1024)", memory_mb=128, **PROCESS)
     assert outcome.status == STATUS_MEMORY_LIMIT
-    assert outcome.peak_memory_mb and outcome.peak_memory_mb > 128
+    # Job Object не даёт превысить лимит: пик остаётся в его пределах.
+    assert outcome.peak_memory_mb is not None
+    assert outcome.peak_memory_mb <= 128
 
 
 def test_hard_output_limit():

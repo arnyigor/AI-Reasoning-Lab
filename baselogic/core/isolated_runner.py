@@ -31,12 +31,13 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 import psutil
 
+from baselogic.core import win_job
 from baselogic.core.execution_backends import (
     BACKEND_CONTAINER,
     BACKEND_PROCESS,
@@ -169,7 +170,10 @@ class RunOutcome:
     truncated: bool = False
     message: str = ""
     backend: str = ""
+    isolation: str = ""
+    unsafe: bool = False
     sentinel_ok: bool = False
+    artifacts: Dict[str, str] = field(default_factory=dict)
 
     def is_ok(self) -> bool:
         return self.status == STATUS_OK
@@ -188,7 +192,10 @@ class RunOutcome:
             "truncated": self.truncated,
             "message": self.message,
             "backend": self.backend,
+            "isolation": self.isolation,
+            "unsafe": self.unsafe,
             "sentinel_ok": self.sentinel_ok,
+            "artifacts": dict(self.artifacts),
         }
 
 
@@ -339,8 +346,27 @@ def _run_process(
         kwargs["start_new_session"] = True
 
     started = time.monotonic()
+    job = None
     try:
-        proc = subprocess.Popen(cmd, **kwargs)  # noqa: S603 — команда формируется нами
+        if win_job.IS_SUPPORTED:
+            # Процесс создаётся приостановленным и попадает в job до первого
+            # исполнения: окна, в котором потомство осталось бы без лимитов, нет.
+            proc, job = win_job.popen_in_job(
+                cmd,
+                # ACTIVE_PROCESS — жёсткий backstop вдвое выше диагностического
+                # порога: статус PROCESS_LIMIT выдаёт наблюдатель, а job
+                # гарантирует, что дерево не разрастётся даже при гонке.
+                win_job.JobLimits(memory_mb=memory_mb, max_processes=max(max_processes * 4, 8)),
+                **kwargs,
+            )
+        else:
+            proc = subprocess.Popen(cmd, **kwargs)  # noqa: S603 — команда формируется нами
+    except win_job.JobError as exc:
+        return RunOutcome(
+            status=STATUS_SETUP_ERROR,
+            message=f"не удалось применить лимиты процесса: {exc}",
+            backend=backend,
+        )
     except OSError as exc:
         return RunOutcome(
             status=STATUS_COMPILER_MISSING,
@@ -353,7 +379,12 @@ def _run_process(
     def apply_limit(status: str) -> None:
         if limit["status"] is None:
             limit["status"] = status
-        _kill_tree(proc)
+        if job is not None:
+            # Атомарно убивает всё дерево, включая процессы, которых мы ещё не
+            # успели увидеть (psutil работает по снимку).
+            job.terminate()
+        else:
+            _kill_tree(proc)
 
     out_pump = _StreamPump(proc.stdout, max_output_bytes, lambda: apply_limit(STATUS_OUTPUT_LIMIT))
     err_pump = _StreamPump(proc.stderr, max_output_bytes, lambda: apply_limit(STATUS_OUTPUT_LIMIT))
@@ -386,16 +417,23 @@ def _run_process(
     try:
         code = proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
-        _kill_tree(proc)
+        apply_limit(STATUS_TIMEOUT)
         code = proc.poll()
     out_pump.join(timeout=5)
     err_pump.join(timeout=5)
 
-    peak_mb = max(peak_mb, _tree_memory_mb(proc.pid))
+    job_peak = job.peak_memory_mb() if job is not None else None
+    if job is not None:
+        job.close()  # KILL_ON_JOB_CLOSE: подстраховка от осиротевших процессов
+    peak_mb = max(peak_mb, job_peak or 0.0, _tree_memory_mb(proc.pid))
     duration_ms = int((time.monotonic() - started) * 1000)
     status = limit["status"]
     if status is None:
         status = STATUS_OK if code == 0 else STATUS_RUNTIME_ERROR
+        # Job Object отказывает в выделении памяти вместо убийства процесса,
+        # поэтому нехватку памяти видно как MemoryError внутри кода модели.
+        if status == STATUS_RUNTIME_ERROR and "MemoryError" in err_pump.text():
+            status = STATUS_MEMORY_LIMIT
 
     return RunOutcome(
         status=status,
@@ -463,25 +501,25 @@ def _run_container(
         backend=BACKEND_CONTAINER,
         max_processes=max_processes + 8,
     )
-    # Если лимит памяти сработал внутри контейнера, docker завершит процесс с 137.
-    if outcome.status == STATUS_RUNTIME_ERROR and outcome.exit_code in (137, 139):
-        return RunOutcome(
-            status=STATUS_MEMORY_LIMIT,
-            exit_code=outcome.exit_code,
-            stdout=outcome.stdout,
-            stderr=outcome.stderr,
-            duration_ms=outcome.duration_ms,
-            peak_memory_mb=outcome.peak_memory_mb,
-            truncated=outcome.truncated,
-            message="контейнер убит по лимиту памяти",
-            backend=outcome.backend,
-        )
     return outcome
 
 
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def _collect(workdir: str, names: Sequence[str]) -> Dict[str, str]:
+    """Читает перечисленные файлы из рабочего каталога до его удаления."""
+    collected: Dict[str, str] = {}
+    for name in names:
+        path = Path(workdir) / name
+        try:
+            if path.is_file():
+                collected[name] = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+    return collected
 
 
 def _tail(outcome: RunOutcome, limit: int = 400) -> str:
@@ -613,6 +651,7 @@ def run_project(
     backend: Optional[str] = None,
     trusted: bool = False,
     allow_process_fallback: bool = False,
+    collect: Sequence[str] = (),
 ) -> RunOutcome:
     """Запускает многофайловый проект (файлы уже подготовлены вызывающей стороной)."""
     return _execute(
@@ -633,6 +672,7 @@ def run_project(
         backend=backend,
         trusted=trusted,
         allow_process_fallback=allow_process_fallback,
+        collect=collect,
     )
 
 
@@ -654,6 +694,7 @@ def run_code(
     backend: Optional[str] = None,
     trusted: bool = False,
     allow_process_fallback: bool = False,
+    collect: Sequence[str] = (),
 ) -> RunOutcome:
     """
     Запускает код модели и возвращает ``RunOutcome``.
@@ -680,6 +721,7 @@ def run_code(
         backend=backend,
         trusted=trusted,
         allow_process_fallback=allow_process_fallback,
+        collect=collect,
     )
 
 
@@ -702,6 +744,7 @@ def _execute(
     backend: Optional[str],
     trusted: bool,
     allow_process_fallback: bool,
+    collect: Sequence[str] = (),
 ) -> RunOutcome:
     language = (language or "").lower()
     if language not in ("python", "javascript", "typescript", "kotlin"):
@@ -720,6 +763,14 @@ def _execute(
             message=f"безопасный backend недоступен: {exc}",
         )
 
+    isolation = selected.isolation
+    # Небезопасным считается запуск недоверенного кода в локальном процессе,
+    # то есть через явный opt-in: такие записи не должны попадать в рейтинг.
+    unsafe = selected.name == BACKEND_PROCESS and not trusted
+
+    def final(outcome: RunOutcome) -> RunOutcome:
+        return replace(outcome, isolation=isolation, unsafe=unsafe)
+
     token = secrets.token_hex(16)
     workdir = tempfile.mkdtemp(prefix="bc-iot-")
     try:
@@ -733,14 +784,17 @@ def _execute(
             preset_files=preset_files,
             token=token,
             module_format=module_format,
+            memory_mb=memory_mb,
         )
         if isinstance(prepared, RunOutcome):
-            return prepared
+            return final(prepared)
         project, run_cmd, compile_cmd = prepared
         try:
             _write_project(workdir, project)
         except (ValueError, OSError) as exc:
-            return RunOutcome(status=STATUS_SETUP_ERROR, message=f"подготовка проекта: {exc}")
+            return final(
+                RunOutcome(status=STATUS_SETUP_ERROR, message=f"подготовка проекта: {exc}")
+            )
 
         in_container = selected.name == BACKEND_CONTAINER
 
@@ -752,14 +806,14 @@ def _execute(
                 in_container=in_container,
                 timeout_s=max(timeout_s, 180.0),
                 # Компиляторам (kotlinc/tsc) нужен запас памяти сверх лимита рантайма.
-                memory_mb=max(memory_mb, 2048),
+                memory_mb=max(memory_mb, 4096),
                 max_output_bytes=max_output_bytes,
                 max_processes=max_processes,
                 cpus=cpus,
                 cpu_limit_s=None,
             )
             if compiled.is_environment_problem():
-                return compiled
+                return final(compiled)
             if not compiled.is_ok():
                 # Не перекрываем диагноз лимитов: иначе нехватка памяти при
                 # компиляции выглядела бы как ошибка кода модели.
@@ -770,11 +824,13 @@ def _execute(
                     STATUS_PROCESS_LIMIT,
                     STATUS_CPU_LIMIT,
                 ):
-                    return compiled
-                return _with_status(
-                    compiled,
-                    STATUS_COMPILE_ERROR,
-                    f"compile: {_tail(compiled) or compiled.status}",
+                    return final(compiled)
+                return final(
+                    _with_status(
+                        compiled,
+                        STATUS_COMPILE_ERROR,
+                        f"compile: {_tail(compiled) or compiled.status}",
+                    )
                 )
 
         outcome = _launch(
@@ -791,7 +847,9 @@ def _execute(
         )
         if test_code.strip() and language in ("python", "javascript", "typescript"):
             outcome = _check_sentinel(outcome, token)
-        return outcome
+        if collect:
+            outcome = replace(outcome, artifacts=_collect(workdir, collect))
+        return final(outcome)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -861,6 +919,7 @@ def _prepare(
     preset_files: Optional[Dict[str, str]],
     token: str,
     module_format: Optional[str],
+    memory_mb: int = DEFAULT_MEMORY_MB,
 ):
     """
     Готовит файлы проекта и команды (компиляция + запуск) списком аргументов.
@@ -896,7 +955,7 @@ def _prepare(
         entry = entry or "Main.kt"
         project = _kotlin_entry_files(code, test_code, entry, files)
 
-    entry = entry or _default_entry(language, project)
+    entry = entry or _default_entry(language, project, module_format)
 
     if language == "python":
         compile_cmd = [
@@ -957,10 +1016,26 @@ def _prepare(
         )
         return RunOutcome(status=STATUS_COMPILER_MISSING, message=f"не найдены: {missing}")
     sources = [name for name in project if name.endswith(".kt")]
-    compile_cmd = [*kotlinc, "-d", "app.jar", *sources]
+    # JVM по умолчанию резервирует под heap четверть ОЗУ — больше лимита job,
+    # поэтому heap задаётся явно от лимита памяти.
+    heap_mb = max(64, int(memory_mb * 0.6))
+    compile_cmd = [
+        *kotlinc,
+        f"-J-Xmx{min(heap_mb * 3, 1536)}m",
+        "-d",
+        "app.jar",
+        *sources,
+    ]
     stdlib = _kotlin_stdlib()
     classpath = "app.jar" + (os.pathsep + stdlib if stdlib else "")
-    return project, [java, "-cp", classpath, _kotlin_main_class(project, entry, test_code)], compile_cmd
+    run_cmd = [
+        java,
+        f"-Xmx{heap_mb}m",
+        "-cp",
+        classpath,
+        _kotlin_main_class(project, entry, test_code),
+    ]
+    return project, run_cmd, compile_cmd
 
 
 def _default_entry(language: str, project: Dict[str, str], module_format: Optional[str]) -> str:
