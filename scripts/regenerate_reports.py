@@ -9,12 +9,13 @@ import sys
 import argparse
 from pathlib import Path
 
-from baselogic.core.logger import setup_logging
-
 # --- Пути и импорты ----------------------------------------------------------
+# Корень проекта должен быть в sys.path ДО импорта baselogic, иначе скрипт
+# падает с ModuleNotFoundError при запуске из произвольной рабочей директории.
 project_root = Path(__file__).resolve().parent.parent
-sys.path.append(str(project_root))         # надёжные относительные импорты
+sys.path.insert(0, str(project_root))
 
+from baselogic.core.logger import setup_logging
 from baselogic.core.reporter import Reporter, log          # основной Reporter
 from baselogic.core.judge_reporter import JudgeReporter     # спец-репортёр
 

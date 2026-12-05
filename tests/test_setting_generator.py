@@ -4,6 +4,12 @@ import unittest
 import os
 import json
 
+import pytest
+
+# grandmaster.src.LinguisticEngine требует pymorphy2 (опциональная зависимость).
+# Без неё модуль не импортируется — пропускаем весь файл, а не ломаем весь прогон.
+pytest.importorskip("pymorphy2", reason="pymorphy2 не установлен (опциональная зависимость)")
+
 from grandmaster.src.SettingGenerator import SettingGenerator
 
 class TestSettingGenerator(unittest.TestCase):

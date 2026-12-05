@@ -3,7 +3,7 @@ rem Запускает основной Python-скрипт-лаунчер, пе
 chcp 65001 > nul
 
 rem Ищем Python с помощью `py.exe` для надежности
-py -3.10 run.py %*
+py -3.12 run.py %*
 
 echo.
 pause

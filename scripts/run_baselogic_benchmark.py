@@ -2,15 +2,15 @@ import logging
 import sys
 from pathlib import Path
 
+# Добавляем корень проекта в sys.path ДО импорта пакетов проекта
+project_root = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(project_root))
+
 from dotenv import load_dotenv
 
 from baselogic.core.config_loader import EnvConfigLoader
 from baselogic.core.logger import setup_logging
 from baselogic.core.test_runner import TestRunner
-
-# Добавляем корень проекта в sys.path для надежных импортов
-project_root = Path(__file__).parent.parent
-sys.path.append(str(project_root))
 
 
 # Импортируем только функцию для настройки файлового логера
@@ -37,10 +37,12 @@ def main():
         # 2. Загружаем переменные из него, явно указывая кодировку
         # 'utf-8-sig' - специальная кодировка, которая умеет обрабатывать и игнорировать BOM
         if dotenv_path.exists():
-            load_dotenv(dotenv_path=dotenv_path, encoding='utf-8-sig')
+            load_dotenv(dotenv_path=dotenv_path, encoding="utf-8-sig")
             print(f"INFO: Переменные из {dotenv_path} загружены.")
         else:
-            print("WARNING: .env файл не найден. Используются только системные переменные окружения.")
+            print(
+                "WARNING: .env файл не найден. Используются только системные переменные окружения."
+            )
 
         config_loader = EnvConfigLoader(prefix="BC")
         config = config_loader.load_config()
@@ -50,8 +52,11 @@ def main():
         log = logging.getLogger(__name__)  # Получаем логгер после настройки
 
         log.info("🚀 Запуск платформы 'Базовый Контроль'...")
-        log.info("   - Модели для тестирования: %s", config.get('models_to_test', 'не указаны'))
-        log.info("   - Набор тестов: %s", config.get('tests_to_run', 'не указан'))
+        log.info(
+            "   - Модели для тестирования: %s",
+            config.get("models_to_test", "не указаны"),
+        )
+        log.info("   - Набор тестов: %s", config.get("tests_to_run", "не указан"))
 
         # 3. (Лучшая практика) Проверяем, что ключевые параметры загружены
         if not config.get("models_to_test") or not config.get("tests_to_run"):
@@ -60,16 +65,21 @@ def main():
                 "Проверьте ваши .env переменные (например, BC_MODELS_0_NAME, BC_TESTS_TO_RUN)."
             )
 
-        logging.info("✅ Конфигурация успешно загружена из переменных окружения.%s", config)
+        logging.info(
+            "✅ Конфигурация успешно загружена из переменных окружения.%s", config
+        )
 
         # Улучшим логирование: выведем только имена моделей для краткости
-        model_names = [model.get('name', 'N/A') for model in config['models_to_test']]
+        model_names = [model.get("name", "N/A") for model in config["models_to_test"]]
         logging.info("   - Модели для тестирования: %s", model_names)
-        logging.info("   - Набор тестов: %s", config.get('tests_to_run'))
+        logging.info("   - Набор тестов: %s", config.get("tests_to_run"))
 
     except Exception as e:
-        logging.critical("❌ Не удалось загрузить или проверить конфигурацию из переменных окружения: %s", e,
-                         exc_info=True)
+        logging.critical(
+            "❌ Не удалось загрузить или проверить конфигурацию из переменных окружения: %s",
+            e,
+            exc_info=True,
+        )
         return
 
     # --- Инициализация и запуск Test Runner'а ---
@@ -83,7 +93,9 @@ def main():
         logging.info("[ЭТАП 3: Генерация отчета]")
         try:
             from baselogic.core.reporter import Reporter
-            from baselogic.core.judge_reporter import JudgeReporter  # если отдельный файл
+            from baselogic.core.judge_reporter import (
+                JudgeReporter,
+            )  # если отдельный файл
 
             results_dir = project_root / "results" / "raw"
 
@@ -104,7 +116,7 @@ def main():
                 report_file = project_root / "BASE_LOGIC_BENCHMARK_REPORT.md"
 
                 if report_content:  # Проверяем, что контент не пустой
-                    with open(report_file, 'w', encoding='utf-8') as f:
+                    with open(report_file, "w", encoding="utf-8") as f:
                         f.write(report_content)
                     logging.info("✅ Основной отчет создан: %s", report_file)
                 else:
@@ -114,7 +126,9 @@ def main():
             if judge_reporter.judge_results.empty:
                 logging.warning("Нет данных для генерации отчета судей")
                 # Создаем файл с сообщением об отсутствии данных
-                judge_leaderboard = "# 🏛️ Рейтинг LLM-Судей\n\nНе найдено данных для оценки судей."
+                judge_leaderboard = (
+                    "# 🏛️ Рейтинг LLM-Судей\n\nНе найдено данных для оценки судей."
+                )
             else:
                 # Генерация отчета судей
                 judge_leaderboard = judge_reporter.generate_judge_leaderboard()
@@ -125,15 +139,20 @@ def main():
             if judge_leaderboard:  # Проверяем, что контент не пустой
                 with open(judge_report_file, "w", encoding="utf-8") as f:
                     f.write(judge_leaderboard)
-                logging.info("✅ Отчет судей создан: %s (размер: %d символов)",
-                             judge_report_file, len(judge_leaderboard))
+                logging.info(
+                    "✅ Отчет судей создан: %s (размер: %d символов)",
+                    judge_report_file,
+                    len(judge_leaderboard),
+                )
             else:
                 logging.warning("Отчет судей пустой")
 
         except ImportError as e:
             logging.error("❌ Ошибка импорта: %s", e)
         except Exception as e:
-            logging.error("❌ Произошла ошибка при генерации отчета: %s", e, exc_info=True)
+            logging.error(
+                "❌ Произошла ошибка при генерации отчета: %s", e, exc_info=True
+            )
 
     logging.info("✅ Работа платформы успешно завершена.")
 
