@@ -4,6 +4,7 @@ from typing import Dict, Any, Optional
 
 from pydantic.v1 import ConfigError
 
+from baselogic.core.preflight import language_ready
 from baselogic.tests.abstract_test_generator import AbstractTestGenerator
 
 
@@ -44,6 +45,14 @@ class KotlinCodeGenTestGenerator(AbstractTestGenerator):
 
     def generate(self) -> Dict[str, Any]:
         """Генерирует тестовый кейс на основе загруженного конфига."""
+
+        # Отсутствие kotlinc — ошибка инфраструктуры, а не провал модели.
+        # Лучше не ставить кейс вовсе, чем записать ложный FAIL.
+        if not language_ready("kotlin"):
+            raise RuntimeError(
+                "INFRA_ERROR: kotlinc не найден — задача "
+                f"{self.test_id} исключена из запуска"
+            )
 
         # Можно добавить динамическую подстановку переменных в промпт, если нужно
         prompt = self.config['prompt_template']

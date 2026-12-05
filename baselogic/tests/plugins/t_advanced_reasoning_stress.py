@@ -187,7 +187,17 @@ class AdvancedReasoningTestGenerator(AbstractTestGenerator):
         return cleaned.strip("`'\" ")
 
     def _normalize_answer(self, text: str) -> str:
-        return re.sub(r"[^a-z0-9:/._-]", "", text.strip().lower())
+        """
+        Нормализация для режима EXACT: только обёртки и пробелы.
+
+        Раньше из строки удалялись все символы вне [a-z0-9:/._-], из-за чего
+        произвольный текст вокруг ответа ("я не уверен, но возможно <url>")
+        сжимался до самого ответа и давал PASS.
+        """
+        normalized = text.strip().strip("`'\"* \t\r\n")
+        normalized = re.sub(r"\s+", " ", normalized).strip()
+        normalized = normalized.rstrip(".,;!")
+        return normalized.lower()
 
     def _insert_puzzle(self, noise_blocks: List[str], puzzle_parts: List[str]) -> str:
         if not noise_blocks:
@@ -801,21 +811,18 @@ class AdvancedReasoningTestGenerator(AbstractTestGenerator):
                 "details": {"score": 1.0, "reason": "exact match"},
             }
 
-        if exp_clean and exp_clean in resp_clean:
-            ratio = len(resp_clean) / max(len(exp_clean), 1)
-            score = 1.0 if ratio <= 3.0 else 0.72
-            return {
-                "is_correct": True,
-                "score": score,
-                "reason": "substring match",
-                "details": {"score": score, "reason": "substring match"},
-            }
-
+        # Ответы здесь — однозначные значения (токен, URL, метка). Совпадение
+        # по подстроке давало PASS на "NOT <ответ>" и на ответе внутри отрицания,
+        # поэтому принимается только точное совпадение после нормализации.
         return {
             "is_correct": False,
             "score": 0.0,
             "reason": f"Expected '{expected_answer}' not found in response.",
-            "details": {"score": 0.0, "reason": f"Expected '{expected_answer}' not found"},
+            "details": {
+                "score": 0.0,
+                "reason": f"Expected '{expected_answer}' not found",
+                "match_type": "not_exact",
+            },
         }
 
 

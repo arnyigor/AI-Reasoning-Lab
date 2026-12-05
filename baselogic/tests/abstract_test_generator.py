@@ -16,8 +16,14 @@ class AbstractTestGenerator(ABC):
     _OPEN_THINK_TAIL_RE = re.compile(r"<think\b[^>]*>.*$", flags=re.DOTALL | re.IGNORECASE)
     _OPEN_THINKING_TAIL_RE = re.compile(r"<thinking\b[^>]*>.*$", flags=re.DOTALL | re.IGNORECASE)
 
-    def __init__(self, test_id: str):
+    # Базовый seed набора задач. Генераторы, которым нужна воспроизводимость,
+    # строят собственный RNG от (seed, индекс кейса) и не используют глобальный random.
+    DEFAULT_SEED = 42
+
+    def __init__(self, test_id: str, seed: Optional[int] = None):
         self.test_id = test_id
+        self.seed = self.DEFAULT_SEED if seed is None else int(seed)
+        self._case_index = 0
 
     def parse_llm_output(self, llm_raw_output: str) -> Dict[str, str]:
         """

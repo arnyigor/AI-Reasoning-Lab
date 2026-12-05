@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 
 from baselogic.core.config_loader import EnvConfigLoader
 from baselogic.core.logger import setup_logging
+from baselogic.core.preflight import log_preflight
 from baselogic.core.test_runner import TestRunner
 
 
@@ -85,6 +86,7 @@ def main():
     # --- Инициализация и запуск Test Runner'а ---
     # (Этот блок остается без изменений)
     logging.info("[ЭТАП 2: Инициализация ядра тестирования]")
+    log_preflight()
     runner = TestRunner(config)
     runner.run()
 

@@ -1,7 +1,7 @@
 import json
 import re
 import logging
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 # Предполагается наличие AbstractTestGenerator в проекте.
 from baselogic.tests.abstract_test_generator import AbstractTestGenerator
@@ -41,18 +41,23 @@ class CustomLogicTestGenerator(AbstractTestGenerator):
     def generate(self) -> Dict[str, Any]:
         """
         Формирует задачу и ожидаемый ответ в JSON‑формате:
-            {"meeting_time":"1:00 PM"}
+            {"meeting_time":"10:00 AM"}
+
+        Раньше в условии не было расстояния между станциями — задача была
+        неразрешима, а эталон (1:00 PM) не выводился из условия.
+        При 190 милях поезда встречаются в 10:00 AM:
+        к 9:00 первый проехал 60 миль, остаётся 130, скорость сближения 130 mph.
         """
         return {
             "prompt": (
                 "If a train leaves station A at 8:00 AM traveling at 60 mph, "
                 "and a second train leaves station B at 9:00 AM traveling at 70 mph, "
+                "and the distance between station A and station B is 190 miles, "
                 "what time will they meet? Return the answer as a JSON object with one field "
                 "`meeting_time` in the format HH:MM AM/PM (e.g., {\"meeting_time\":\"3:00 PM\"}). "
                 "Do not add any other text."
             ),
-            # Для примера ожидаемый ответ – 1:00 PM
-            "expected_output": "{\"meeting_time\": \"1:00 PM\"}",
+            "expected_output": "{\"meeting_time\": \"10:00 AM\"}",
         }
 
     # ------------------------------------------------------------------
@@ -74,6 +79,16 @@ class CustomLogicTestGenerator(AbstractTestGenerator):
             # Основная проверка
             results = self._perform_verification(llm_times, exp_times)
 
+            # Строгий приём: ответ должен быть JSON-объектом с одним полем
+            # meeting_time и содержать ровно одно время. Свободный текст и
+            # несколько времён (включая отрицание правильного) — не зачёт.
+            payload = self._load_meeting_payload(llm_output)
+            strict_ok = (
+                payload is not None
+                and len(llm_times) == 1
+                and results.get("exact_time_match", False)
+            )
+
             # Точное совпадение строки (JSON‑объект без пробелов)
             cleaned_llm = llm_output.strip()
             cleaned_exp = expected_output.strip()
@@ -83,15 +98,7 @@ class CustomLogicTestGenerator(AbstractTestGenerator):
             # Уровень уверенности
             confidence = self._calculate_confidence(results, llm_times)
 
-            is_correct = any(
-                [
-                    results.get("exact_time_match", False),
-                    results.get("approximate_time_match", False),
-                    results.get("format_flexibility_match", False),
-                    results.get("substring_match", False) and confidence > 0.7,
-                    results.get("exact_text_match", False),
-                    ]
-            )
+            is_correct = strict_ok
 
             log.info(f"Verification completed: {is_correct}, confidence: {confidence:.2f}")
 
@@ -104,6 +111,7 @@ class CustomLogicTestGenerator(AbstractTestGenerator):
                     "extracted_expected_times": exp_times,
                     "verification_results": results,
                     "confidence_level": confidence,
+                    "strict_json": payload is not None,
                 },
                 "confidence": confidence,
             }
@@ -115,6 +123,19 @@ class CustomLogicTestGenerator(AbstractTestGenerator):
                 "details": {"error": str(exc), "fallback_used": True},
                 "confidence": 0.0,
             }
+
+    def _load_meeting_payload(self, text: str) -> Optional[Dict[str, Any]]:
+        """JSON-объект с единственным смысловым полем meeting_time либо None."""
+        cleaned = self._cleanup_llm_response(text).strip()
+        try:
+            payload = json.loads(cleaned)
+        except Exception:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        if not isinstance(payload.get("meeting_time"), str):
+            return None
+        return payload
 
     # ------------------------------------------------------------------
     #  Извлечение времени из JSON (или fallback на текст)
@@ -137,13 +158,22 @@ class CustomLogicTestGenerator(AbstractTestGenerator):
     def _extract_times(self, text: str) -> List[Dict[str, Any]]:
         """
         Находит все упоминания времени в тексте и возвращает список словарей.
+
+        Паттерны упорядочены от конкретного к общему, поэтому пересекающиеся
+        совпадения отбрасываются: иначе "10:00 AM" давало два значения
+        (10:00 AM и ложно распознанное 24-часовое "10:00").
         """
-        times = []
+        times: List[Dict[str, Any]] = []
+        taken_spans: List[Tuple[int, int]] = []
 
         for pattern in self._TIME_PATTERNS:
             for match in pattern.finditer(text):
+                start, end = match.span()
+                if any(s <= start < e or s < end <= e for s, e in taken_spans):
+                    continue
                 parsed = self._parse_time_match(match)
                 if parsed:
+                    taken_spans.append((start, end))
                     times.append(parsed)
 
         return times
@@ -174,53 +204,29 @@ class CustomLogicTestGenerator(AbstractTestGenerator):
 
             groups = match.groups()
 
-            # 12‑часовой формат с точками и/или пробелом
-            if len(groups) >= 2 and re.search(r'[ap]\.?m\.?', groups[1], re.IGNORECASE):
-                hour, period_raw = int(groups[0]), groups[1]
-                period = "PM" if re.search(r'p', period_raw, re.IGNORECASE) else "AM"
-                hour_24 = self._to_24h(hour, period)
-                return {
-                    "original": original,
-                    "hour_24": hour_24,
-                    "minute": 0,
-                    "period": period,
-                    "minutes_since_midnight": hour_24 * 60,
-                }
+            # Наличие AM/PM определяем по исходному тексту совпадения, а не по
+            # форме групп: у 24-часового шаблона группа 2 — это минуты, и старый
+            # код принимал её за период ("10:00" разбиралось как 22:00).
+            period_match = re.search(r"([ap])\.?m\.?", original, re.IGNORECASE)
+            hour = int(groups[0])
+            minute = 0
+            if len(groups) >= 2 and groups[1] and str(groups[1]).isdigit():
+                minute = int(groups[1])
 
-            # 12‑часовой формат с минутами и AM/PM
-            if len(groups) == 3 and groups[2]:
-                hour, minute, period = int(groups[0]), int(groups[1]), groups[2].upper()
+            if period_match:
+                period = "PM" if period_match.group(1).lower() == "p" else "AM"
                 hour_24 = self._to_24h(hour, period)
-                return {
-                    "original": original,
-                    "hour_24": hour_24,
-                    "minute": minute,
-                    "period": period,
-                    "minutes_since_midnight": hour_24 * 60 + minute,
-                }
+            else:
+                period = None
+                hour_24 = hour
 
-            # только час + AM/PM
-            if len(groups) == 2 and groups[1]:
-                hour, period = int(groups[0]), groups[1].upper()
-                hour_24 = self._to_24h(hour, period)
-                return {
-                    "original": original,
-                    "hour_24": hour_24,
-                    "minute": 0,
-                    "period": period,
-                    "minutes_since_midnight": hour_24 * 60,
-                }
-
-            # 24‑часовой формат без AM/PM
-            if len(groups) == 2:
-                hour, minute = int(groups[0]), int(groups[1])
-                return {
-                    "original": original,
-                    "hour_24": hour,
-                    "minute": minute,
-                    "period": None,
-                    "minutes_since_midnight": hour * 60 + minute,
-                }
+            return {
+                "original": original,
+                "hour_24": hour_24,
+                "minute": minute,
+                "period": period,
+                "minutes_since_midnight": hour_24 * 60 + minute,
+            }
 
         except Exception as exc:
             log.warning(f"Failed to parse time match: {exc}")

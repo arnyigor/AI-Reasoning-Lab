@@ -284,6 +284,17 @@ class RussianAdvancedMultiHopContextGenerator(AbstractTestGenerator):
                 mismatches[key] = {"expected": exp, "actual": act}
 
         if not mismatches:
+            # Поля совпали, но ответ может содержать отрицание или объяснение.
+            # Принимаем только случай, когда весь ответ — это искомая строка
+            # (с точностью до обёрток, пробелов и метки "Ответ:").
+            expected_canon = self._canonical_answer(expected_str)
+            actual_canon = self._canonical_answer(clean_resp)
+            if actual_canon != expected_canon:
+                result["details"]["match_type"] = "extra_content"
+                result["details"]["canonical_expected"] = expected_canon[:200]
+                result["details"]["canonical_actual"] = actual_canon[:200]
+                return result
+
             result["is_correct"] = True
             result["score"] = 1.0
             result["details"]["match_type"] = "exact_structured_match"
@@ -292,6 +303,13 @@ class RussianAdvancedMultiHopContextGenerator(AbstractTestGenerator):
         result["details"]["match_type"] = "field_mismatch"
         result["details"]["mismatches"] = mismatches
         return result
+
+    def _canonical_answer(self, text: str) -> str:
+        """Каноническая форма для строгого сравнения: без обёрток, пробелов, метки и регистра."""
+        value = text.strip().strip("`'\"*")
+        value = re.sub(r"^(?:ответ|answer)\s*:\s*", "", value, flags=re.IGNORECASE)
+        value = re.sub(r"\s+", "", value)
+        return value.lower()
 
     def _extract_answer_fields(self, text: str) -> Optional[Dict[str, str]]:
         if not text:

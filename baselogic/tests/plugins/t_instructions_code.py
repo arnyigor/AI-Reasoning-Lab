@@ -8,6 +8,7 @@ import tempfile
 from typing import Dict, Any, List, Optional
 from dataclasses import dataclass, field
 
+from baselogic.core.preflight import language_ready
 from baselogic.tests.abstract_test_generator import AbstractTestGenerator
 
 log = logging.getLogger(__name__)
@@ -53,9 +54,59 @@ class CombatCodeAgentTestGenerator(AbstractTestGenerator):
     - Улучшенные структурные проверки
     """
 
-    def __init__(self, test_id: str = "t_instructions_code"):
-        super().__init__(test_id)
-        self.tasks = self._init_combat_tasks()
+    def __init__(self, test_id: str = "t_instructions_code", seed: Optional[int] = None):
+        super().__init__(test_id, seed=seed)
+        self.tasks = self._filter_objectively_verified(self._init_combat_tasks())
+        # Детерминированный порядок обхода: одинаковый seed даёт одинаковую
+        # последовательность задач, а последовательные кейсы покрывают банк равномерно.
+        self._case_order = random.Random(self.seed).sample(
+            range(len(self.tasks)), len(self.tasks)
+        )
+
+    # Задачи без исполняемой проверки (test_mode="structure_only") проходятся
+    # пустым каркасом, содержащим нужные подстроки в комментариях. python_add_retry
+    # остаётся без поведенческой проверки — его test_code смотрит только на имя
+    # параметра в сигнатуре. Все они исключены до появления объективных валидаторов.
+    UNVERIFIED_TASK_IDS = {
+        "kotlin_add_error_handling",
+        "kotlin_error_handling_en",
+        "ts_add_types",
+        "kotlin_callback_to_flow",
+        "kotlin_code_review_fixes",
+        "kotlin_sealed_class",
+        "python_pydantic_model",
+        "python_add_retry",
+    }
+
+    def _filter_objectively_verified(self, tasks: List[CodeTask]) -> List[CodeTask]:
+        """Оставляет только задачи, у которых есть исполняемая проверка и есть рантайм."""
+        kept: List[CodeTask] = []
+        for task in tasks:
+            if task.task_id in self.UNVERIFIED_TASK_IDS:
+                log.info(
+                    "Задача %s исключена из банка: нет объективной проверки",
+                    task.task_id,
+                )
+                continue
+            if not (task.test_mode == "execute" and task.test_code.strip()):
+                log.info(
+                    "Задача %s исключена из банка: отсутствует исполняемый тест",
+                    task.task_id,
+                )
+                continue
+            if not language_ready(task.language):
+                log.warning(
+                    "Задача %s исключена из банка: нет инструмента для языка %s",
+                    task.task_id,
+                    task.language,
+                )
+                continue
+            kept.append(task)
+        if not kept:
+            raise RuntimeError(
+                "t_instructions_code: в банке не осталось задач с объективной проверкой"
+            )
+        return kept
 
     def _init_combat_tasks(self) -> List[CodeTask]:
         """Боевые задачи из реальной практики."""
@@ -799,7 +850,8 @@ Convert to Pydantic v2 model with validation:
     # ══════════════════════════════════════════════════════════════════════
 
     def generate(self) -> Dict[str, Any]:
-        task = random.choice(self.tasks)
+        task = self.tasks[self._case_order[self._case_index % len(self._case_order)]]
+        self._case_index += 1
         prompt = self._build_agent_prompt(task)
 
         return {
@@ -887,6 +939,19 @@ Convert to Pydantic v2 model with validation:
 
     def verify(self, llm_output: str, expected_output: Any) -> Dict[str, Any]:
         task: CodeTask = expected_output["task"]
+
+        # Без исполняемого теста успех не засчитывается: статический анализ
+        # (подстроки + баланс скобок) доказывает только наличие текста в ответе.
+        if not (task.test_mode == "execute" and task.test_code.strip()):
+            return {
+                "is_correct": False,
+                "details": {
+                    "status": "NOT_VERIFIED",
+                    "level": "no_executable_test",
+                    "task_id": task.task_id,
+                    "error": "Нет исполняемой проверки для задачи",
+                },
+            }
 
         # Извлекаем код
         code = self._extract_code(llm_output, task.language)
