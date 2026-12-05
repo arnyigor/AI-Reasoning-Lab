@@ -226,3 +226,6 @@ node_modules/
 /scripts/hf_cache.db-journal
 /scripts/generated_tasks/kotlin_task_32k.txt
 /scripts/generated_tasks/task_32k.txt
+
+# Прерванные/неполные прогоны — не участвуют в отчётах и не коммитятся
+results/raw_incomplete/
