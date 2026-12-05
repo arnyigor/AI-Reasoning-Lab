@@ -1,10 +1,10 @@
 """
-Контрактные тесты изолированного исполнителя (P1).
+Контрактные тесты изолированного исполнителя.
 
-Проверяют обязательный минимум: успешный и неуспешный запуск, таймаут без
-оставшихся процессов, лимиты памяти и вывода, отсутствие компилятора как
-проблему окружения, недоступность секретов/файлов/сети, а также пилотную
-интеграцию с t_instructions_code.
+Большинство проверок выполняется на локальном (процессном) backend'е: он
+доступен всегда и позволяет проверить guard, лимиты и обработку статусов.
+Безопасный контейнерный backend проверяется отдельно — тесты, которым он нужен,
+пропускаются с явной причиной, если docker/podman недоступны.
 """
 
 from __future__ import annotations
@@ -29,11 +29,18 @@ from baselogic.core.isolated_runner import (
 from baselogic.core.preflight import language_ready
 from baselogic.tests.plugins import t_instructions_code as plugin
 
+# Явный процессный backend: только для доверенного кода и диагностики.
+PROCESS = {"backend": "process", "trusted": True}
+
+
+def _run(language: str, code: str, **kwargs):
+    return run_code(language, code, **PROCESS, **kwargs)
+
 # --- 1. корректная и некорректная программа ----------------------------------
 
 
 def test_correct_python_program_runs():
-    outcome = run_code("python", "value = 40 + 2", test_code="assert value == 42")
+    outcome = _run("python", "value = 40 + 2", test_code="assert value == 42")
     assert outcome.status == STATUS_OK, outcome.to_dict()
     assert outcome.exit_code == 0
 
@@ -41,25 +48,25 @@ def test_correct_python_program_runs():
 def test_correct_javascript_program_runs():
     if not language_ready("javascript"):
         pytest.skip("node не установлен")
-    outcome = run_code("javascript", "const v = 40 + 2;", test_code="if (v !== 42) throw new Error('bad');")
+    outcome = _run("javascript", "const v = 40 + 2;", test_code="if (v !== 42) throw new Error('bad');")
     assert outcome.status == STATUS_OK, outcome.to_dict()
 
 
 def test_correct_typescript_program_runs():
     if not language_ready("typescript"):
         pytest.skip("tsc/node не установлены")
-    outcome = run_code("typescript", "const v: number = 40 + 2;", test_code="if (v !== 42) throw new Error('bad');")
+    outcome = _run("typescript", "const v: number = 40 + 2;", test_code="if (v !== 42) throw new Error('bad');")
     assert outcome.status == STATUS_OK, outcome.to_dict()
 
 
 def test_incorrect_program_is_rejected():
-    outcome = run_code("python", "value = 41", test_code="assert value == 42")
+    outcome = _run("python", "value = 41", test_code="assert value == 42")
     assert outcome.status == STATUS_RUNTIME_ERROR
     assert "AssertionError" in outcome.stderr
 
 
 def test_syntax_error_is_reported_as_compile_error():
-    outcome = run_code("python", "def broken(:")
+    outcome = _run("python", "def broken(:")
     assert outcome.status == STATUS_COMPILE_ERROR
     assert outcome.status != STATUS_OK
 
@@ -67,7 +74,7 @@ def test_syntax_error_is_reported_as_compile_error():
 def test_incorrect_typescript_is_rejected_as_compile_error():
     if not language_ready("typescript"):
         pytest.skip("tsc/node не установлены")
-    outcome = run_code("typescript", "const v: string = 42;")
+    outcome = _run("typescript", "const v: string = 42;")
     assert outcome.status == STATUS_COMPILE_ERROR
 
 
@@ -90,7 +97,7 @@ def _processes_with_marker(marker: str) -> list[int]:
 
 def test_infinite_loop_is_killed_on_timeout():
     started = time.monotonic()
-    outcome = run_code("python", "while True:\n    pass", timeout_s=1.0)
+    outcome = _run("python", "while True:\n    pass", timeout_s=1.0)
     elapsed = time.monotonic() - started
     assert outcome.status == STATUS_TIMEOUT, outcome.to_dict()
     assert elapsed < 15, f"таймаут не сработал вовремя: {elapsed:.1f}s"
@@ -103,7 +110,7 @@ def test_child_processes_do_not_survive_timeout():
         "while True:\n"
         "    pass\n"
     )
-    outcome = run_code("python", code, timeout_s=1.5)
+    outcome = _run("python", code, timeout_s=1.5)
     assert outcome.status == STATUS_TIMEOUT, outcome.to_dict()
 
     for _ in range(50):  # даём ОС время снять процессы
@@ -120,14 +127,14 @@ def test_child_processes_do_not_survive_timeout():
 
 
 def test_memory_limit_is_enforced():
-    outcome = run_code("python", "block = bytearray(400 * 1024 * 1024)", memory_mb=128, timeout_s=15)
+    outcome = _run("python", "block = bytearray(400 * 1024 * 1024)", memory_mb=128, timeout_s=15)
     assert outcome.status == STATUS_MEMORY_LIMIT, outcome.to_dict()
     assert outcome.status != STATUS_OK
 
 
 def test_output_limit_is_enforced():
     code = "for _ in range(200000):\n    print('x' * 64)\n"
-    outcome = run_code("python", code, max_output_bytes=4096, timeout_s=15)
+    outcome = _run("python", code, max_output_bytes=4096, timeout_s=15)
     assert outcome.status == STATUS_OUTPUT_LIMIT, outcome.to_dict()
     assert outcome.truncated is True
     assert len(outcome.stdout.encode("utf-8")) <= 4096
@@ -137,15 +144,19 @@ def test_output_limit_is_enforced():
 
 
 @pytest.mark.skipif(language_ready("kotlin"), reason="kotlinc установлен, сценарий недоступен")
-def test_missing_compiler_is_environment_problem():
-    outcome = run_code("kotlin", "fun main() { println(42) }")
-    assert outcome.status == STATUS_COMPILER_MISSING
+def test_missing_compiler_is_environment_problem(monkeypatch):
+    # Компилятор может быть установлен (например, в составе Android Studio),
+    # поэтому отсутствие инструмента эмулируется явно.
+    monkeypatch.setattr("baselogic.core.isolated_runner._which", lambda name: None)
+    monkeypatch.setattr("baselogic.core.isolated_runner._kotlinc_candidates", lambda: [])
+    outcome = _run("kotlin", "fun main() { println(42) }")
+    assert outcome.status == STATUS_COMPILER_MISSING, outcome.to_dict()
     assert outcome.status != STATUS_OK
     assert outcome.is_environment_problem() is True
 
 
 def test_unsupported_language_is_setup_error_not_success():
-    outcome = run_code("ruby", "puts 42")
+    outcome = _run("ruby", "puts 42")
     assert outcome.status != STATUS_OK
     assert outcome.is_environment_problem() is True
 
@@ -184,20 +195,20 @@ def test_environment_secrets_are_not_visible(monkeypatch):
         "print('visible' if visible else 'hidden')\n"
         "sys.exit(1 if visible else 0)\n"
     )
-    outcome = run_code("python", code)
+    outcome = _run("python", code)
     assert outcome.status == STATUS_OK, outcome.to_dict()
     assert outcome.stdout.strip() == "hidden"
 
 
 def test_files_outside_workdir_are_not_readable():
     outside = str(plugin.__file__)  # любой реальный файл вне рабочего каталога
-    outcome = run_code("python", f"print(open({outside!r}).read()[:10])")
+    outcome = _run("python", f"print(open({outside!r}).read()[:10])")
     assert outcome.status == STATUS_RUNTIME_ERROR
     assert "PermissionError" in outcome.stderr
 
 
 def test_network_access_is_blocked():
-    outcome = run_code(
+    outcome = _run(
         "python",
         "import socket\nsocket.create_connection(('1.1.1.1', 80), timeout=1)",
         timeout_s=15,
@@ -213,5 +224,5 @@ def test_workdir_is_writable_and_tempdir_exists():
         "assert open('local.txt').read() == 'ok'\n"
         "assert os.path.isdir(tempfile.gettempdir())\n"
     )
-    outcome = run_code("python", code)
+    outcome = _run("python", code)
     assert outcome.status == STATUS_OK, outcome.to_dict()

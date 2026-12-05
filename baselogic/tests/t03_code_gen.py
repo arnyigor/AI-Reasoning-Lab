@@ -1,15 +1,21 @@
 import logging
 import random
 import re
-import traceback
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 
+from baselogic.core.generated_case import VerificationResult
+from baselogic.core.isolated_runner import run_code
 from baselogic.tests.abstract_test_generator import AbstractTestGenerator
 
 log = logging.getLogger(__name__)
 
 
 class CodeGenTestGenerator(AbstractTestGenerator):
+    # Лимиты изолированного исполнения кода модели.
+    EXEC_TIMEOUT_S = 20.0
+    EXEC_MEMORY_MB = 512
+    EXEC_MAX_OUTPUT_BYTES = 64 * 1024
+
     """
     Генератор тестов на написание Python-кода.
 
@@ -22,18 +28,6 @@ class CodeGenTestGenerator(AbstractTestGenerator):
     """
 
     # Безопасный набор builtins для exec()
-    SAFE_BUILTINS = {
-        'abs': abs, 'all': all, 'any': any, 'bool': bool,
-        'chr': chr, 'dict': dict, 'enumerate': enumerate,
-        'filter': filter, 'float': float, 'frozenset': frozenset,
-        'int': int, 'isinstance': isinstance, 'issubclass': issubclass,
-        'len': len, 'list': list, 'map': map, 'max': max, 'min': min,
-        'ord': ord, 'print': print, 'range': range, 'reversed': reversed,
-        'round': round, 'set': set, 'slice': slice, 'sorted': sorted,
-        'str': str, 'sum': sum, 'tuple': tuple, 'type': type, 'zip': zip,
-        'True': True, 'False': False, 'None': None,
-        '__import__': None,  # Блокируем import
-    }
 
     def generate(self) -> Dict[str, Any]:
         tasks = [
@@ -129,10 +123,11 @@ class CodeGenTestGenerator(AbstractTestGenerator):
         Этапы:
         1. Извлечение кода из ответа (многоступенчатое)
         2. Санитизация (замена типографских символов)
-        3. Компиляция (проверка синтаксиса отдельно от выполнения)
-        4. Выполнение в песочнице
-        5. Поиск нужной функции
-        6. Прогон assert-тестов
+        3. Исполнение кода и доверенных assert-тестов в изолированном процессе
+
+        Код модели больше не исполняется в процессе теста: вердикт считает
+        исполнитель по коду возврата и одноразовому маркеру, который печатает
+        только доверенный хвост с тестами.
         """
         func_name = expected_output['function_name']
         tests = expected_output['tests']
@@ -141,131 +136,83 @@ class CodeGenTestGenerator(AbstractTestGenerator):
         code, extraction_method = self._extract_python_code(llm_output)
 
         if code is None:
-            return {
-                'is_correct': False,
-                'details': {
+            return VerificationResult.failed(
+                'Блок Python-кода не найден в ответе',
+                diagnostics={
                     'error': 'Блок Python-кода не найден в ответе',
                     'extraction_method': extraction_method,
                     'raw_output_preview': llm_output[:500],
                 },
-            }
+            ).to_verify_dict()
 
         log.debug("Извлечённый код (метод: %s):\n%s", extraction_method, code)
 
         # --- ЭТАП 2: Санитизация ---
         code = self._sanitize_python_code(code)
 
-        # --- ЭТАП 3: Компиляция (проверяем синтаксис отдельно) ---
-        try:
-            compiled = compile(code, '<llm_generated>', 'exec')
-        except SyntaxError as e:
-            return {
-                'is_correct': False,
-                'details': {
-                    'error': 'Синтаксическая ошибка в коде',
-                    'syntax_error': str(e),
-                    'line': e.lineno,
-                    'code_preview': code[:500],
-                },
-            }
-
-        # --- ЭТАП 4: Выполнение в песочнице ---
-        sandbox = {'__builtins__': self.SAFE_BUILTINS.copy()}
-        # Добавляем re, так как он может понадобиться для is_palindrome
-        import re as re_module
-        sandbox['re'] = re_module
-
-        try:
-            exec(compiled, sandbox)
-        except Exception as e:
-            return {
-                'is_correct': False,
-                'details': {
-                    'error': 'Ошибка выполнения кода',
-                    'exception_type': type(e).__name__,
-                    'exception_message': str(e),
-                    'traceback': traceback.format_exc(),
-                    'code_preview': code[:500],
-                },
-            }
-
-        # --- ЭТАП 5: Поиск функции ---
-        actual_func_name = self._find_function(
-            sandbox, func_name
+        # --- ЭТАП 3: Исполнение в изолированном процессе ---
+        outcome = run_code(
+            "python",
+            code,
+            test_code=self._build_trusted_tail(tests, func_name),
+            timeout_s=self.EXEC_TIMEOUT_S,
+            memory_mb=self.EXEC_MEMORY_MB,
+            max_output_bytes=self.EXEC_MAX_OUTPUT_BYTES,
         )
-
-        if actual_func_name is None:
-            # Список всех определённых функций для диагностики
-            defined_funcs = [
-                name
-                for name, obj in sandbox.items()
-                if callable(obj)
-                   and not name.startswith('_')
-                   and name not in self.SAFE_BUILTINS
-            ]
-            return {
-                'is_correct': False,
-                'details': {
-                    'error': (
-                        f"Функция '{func_name}' не найдена "
-                        f"в определённом коде"
-                    ),
-                    'defined_functions': defined_funcs,
-                    'code_preview': code[:500],
-                },
-            }
-
-        # --- ЭТАП 6: Прогон тестов ---
-        passed_tests = 0
-        total_tests = len(tests)
-
-        for i, test_case in enumerate(tests):
-            # Подставляем реальное имя функции, если оно отличается
-            adapted_test = test_case.replace(func_name, actual_func_name)
-
-            try:
-                # Выполняем тест в том же sandbox, где определена функция
-                exec(
-                    compile(adapted_test, f'<test_{i}>', 'exec'),
-                    sandbox,
-                )
-                passed_tests += 1
-            except AssertionError:
-                # Получаем фактический результат для диагностики
-                actual_result = self._get_actual_result(
-                    adapted_test, sandbox
-                )
-                return {
-                    'is_correct': False,
-                    'details': {
-                        'error': 'Тест не пройден (AssertionError)',
-                        'failed_test_index': i,
-                        'failed_test': test_case,
-                        'actual_result': actual_result,
-                        'passed_tests': f"{passed_tests}/{total_tests}",
-                    },
-                }
-            except Exception as e:
-                return {
-                    'is_correct': False,
-                    'details': {
-                        'error': 'Ошибка выполнения теста',
-                        'failed_test_index': i,
-                        'failed_test': test_case,
-                        'exception_type': type(e).__name__,
-                        'exception_message': str(e),
-                        'passed_tests': f"{passed_tests}/{total_tests}",
-                    },
-                }
-
-        return {
-            'is_correct': True,
-            'details': {
-                'status': f'Все тесты пройдены ({total_tests}/{total_tests})',
-                'function_name': actual_func_name,
-                'extraction_method': extraction_method,
-            },
+        diagnostics = {
+            "extraction_method": extraction_method,
+            "function_name": func_name,
+            "execution_status": outcome.status,
+            "backend": outcome.backend,
+            "duration_ms": outcome.duration_ms,
+            "stdout_preview": outcome.stdout[:300],
+            "stderr_preview": outcome.stderr[-800:],
+            "tests_total": len(tests),
+            "code_preview": code[:500],
         }
+
+        if outcome.is_environment_problem():
+            return VerificationResult.infra_error(
+                outcome.message or outcome.status,
+                diagnostics=diagnostics,
+            ).to_verify_dict()
+
+        if outcome.is_ok():
+            return VerificationResult.passed(
+                diagnostics={
+                    'status': f'Все тесты пройдены ({len(tests)}/{len(tests)})',
+                    **diagnostics,
+                }
+            ).to_verify_dict()
+
+        error_text = (outcome.stderr or outcome.message or outcome.status).strip()
+        return VerificationResult.failed(
+            f"код не прошёл проверку ({outcome.status})",
+            diagnostics={
+                'error': 'Ошибка выполнения кода',
+                'exception_type': outcome.status,
+                'exception_message': error_text[-500:],
+                **diagnostics,
+            },
+        ).to_verify_dict()
+
+    @staticmethod
+    def _build_trusted_tail(tests: List[str], func_name: str) -> str:
+        """
+        Доверенный хвост: алиас функции модели под ожидаемым именем и assert-тесты.
+
+        Тесты берутся из набора задач, а не из ответа модели, поэтому подменить
+        проверку через вывод модели нельзя.
+        """
+        alias = (
+            f"if {func_name!r} not in globals():\n"
+            f"    for _bc_name, _bc_value in list(globals().items()):\n"
+            f"        if callable(_bc_value) and not _bc_name.startswith('_'):\n"
+            f"            globals()[{func_name!r}] = _bc_value\n"
+            f"            break\n"
+        )
+        body = "\n".join(tests)
+        return f"{alias}\n{body}\n"
 
     # ==================================================================
     #  Вспомогательные методы
@@ -397,79 +344,3 @@ class CodeGenTestGenerator(AbstractTestGenerator):
         lines = code.split('\n')
         cleaned_lines = [line.rstrip() for line in lines]
         return '\n'.join(cleaned_lines)
-
-    def _find_function(
-            self,
-            namespace: Dict[str, Any],
-            expected_name: str,
-    ) -> Optional[str]:
-        """
-        Ищет функцию в namespace.
-        Поддерживает нечёткое совпадение (подчёркивания, регистр).
-        """
-        # Точное совпадение
-        if expected_name in namespace and callable(namespace[expected_name]):
-            return expected_name
-
-        # Все callable в namespace (исключаем builtins)
-        candidates = [
-            name
-            for name, obj in namespace.items()
-            if callable(obj)
-               and not name.startswith('_')
-               and name not in self.SAFE_BUILTINS
-               and name != 're'  # Исключаем импортированные модули
-        ]
-
-        if not candidates:
-            return None
-
-        # Нормализуем для сравнения
-        normalized_expected = expected_name.replace('_', '').lower()
-
-        for candidate in candidates:
-            normalized_candidate = candidate.replace('_', '').lower()
-            if normalized_candidate == normalized_expected:
-                log.info(
-                    "Найдена функция '%s' (ожидалась '%s')",
-                    candidate,
-                    expected_name,
-                )
-                return candidate
-
-        # Если ровно одна функция — вероятно, она и есть нужная
-        if len(candidates) == 1:
-            log.warning(
-                "Единственная функция '%s' используется вместо '%s'",
-                candidates[0],
-                expected_name,
-            )
-            return candidates[0]
-
-        return None
-
-    def _get_actual_result(
-            self, test_expr: str, namespace: Dict[str, Any]
-    ) -> str:
-        """
-        Пытается получить фактический результат выражения
-        из проваленного assert для диагностики.
-        """
-        try:
-            # Извлекаем выражение из assert: "assert expr == expected"
-            match = re.match(
-                r'assert\s+(.+?)\s*==\s*(.+)',
-                test_expr.strip(),
-            )
-            if match:
-                call_expr = match.group(1).strip()
-                expected_val = match.group(2).strip()
-                actual = eval(call_expr, namespace)
-                return (
-                    f"Вызов: {call_expr} → "
-                    f"Получено: {actual!r}, "
-                    f"Ожидалось: {expected_val}"
-                )
-        except Exception as e:
-            return f"Не удалось получить фактический результат: {e}"
-        return "N/A"

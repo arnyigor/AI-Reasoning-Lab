@@ -1,47 +1,63 @@
 # Аудит мест исполнения недоверенного кода
 
-Дата среза: коммит `feature/plugin-infrastructure` (после P0 `44634ee`).
+Дата среза: ветка `feature/plugin-infrastructure`, после P1.1.
 Область: `baselogic/tests/**`, `baselogic/core/**`.
 
 Классификация:
 
-* **EXEC** — исполняется код, сгенерированный моделью (или его тесты).
-* **SYNTAX** — только проверка синтаксиса/статический анализ; доказательством работоспособности не считается.
-* **INFRA** — подпроцесс не для исполнения кода модели (git clone, инвентаризация системы).
-* **NONE** — совпадение по тексту (комментарий, докстринг, имя переменной `eval_match`).
+* **EXEC-MIGRATED** — код модели исполняется общим изолированным исполнителем.
+* **EXEC-DISABLED** — исполнение в процессе теста осталось в коде, но плагин
+  исключён из discovery (файл начинается с `_`) до миграции.
+* **SYNTAX** — только проверка синтаксиса/статический анализ; доказательством
+  работоспособности не считается.
+* **INFRA** — подпроцесс не для исполнения кода модели (git clone, инвентаризация).
+* **NONE** — совпадение по тексту (комментарий, докстринг, имя переменной).
 
-## Что реально исполняет код модели
+## Что исполняет код модели
 
-| Файл | Строки | Способ | Статус |
-|---|---|---|---|
-| `baselogic/tests/plugins/t_instructions_code.py` | 1069 | `compile()` в `_check_syntax` | **SYNTAX** |
-| `baselogic/tests/plugins/t_instructions_code.py` | `_run_functional_test` | `run_code()` — изолированный процесс | **EXEC → переведено на общий исполнитель (P1)** |
-| `baselogic/tests/t03_code_gen.py` | 160, 179, 228–229, 375, 467 | `exec(compile(...))` в процессе теста, ограниченный `SAFE_BUILTINS`, `eval()` для тест-выражения | **EXEC (in-process) — требует миграции** |
-| `baselogic/tests/plugins/t_mvc_complex_code_problem.py` | 233–234, 253 | `exec()` кода модели и тестов в процессе | **EXEC (in-process)** |
-| `baselogic/tests/plugins/t_neural_labyrinth.py` | 249, 469 | `compile()` + `exec()`, таймаут через `thread.join` (поток не убивается) | **EXEC (in-process)** |
-| `baselogic/tests/plugins/t_spreadsheet_codegen.py` | 309 | `subprocess.run(python -I ...)` в temp-каталоге, но с полным `os.environ` (секреты видны), без лимитов памяти/вывода | **EXEC (subprocess, слабая изоляция)** |
-| `baselogic/core/jvm_runner.py` | 209, 229 | `kotlinc` + `java` (рантайм для kotlin-задач) | **EXEC (subprocess)** |
-| `baselogic/tests/plugins/_t_complex_code_problem.py` | 138, 145 | `exec()` кода модели и тестов | **EXEC (in-process), плагин отключён в P0** |
+| Файл | Как | Статус |
+|---|---|---|
+| `baselogic/tests/t03_code_gen.py` | `run_code("python", ...)` + доверенный хвост с assert-тестами; `exec`/`eval` удалены | **EXEC-MIGRATED (P1.1)** |
+| `baselogic/tests/plugins/t_instructions_code.py` | `run_code(...)` для python/javascript; `compile()` только в `_check_syntax` | **EXEC-MIGRATED (P1) + SYNTAX** |
+| `baselogic/tests/plugins/_t_neural_labyrinth.py` | `compile()` + `exec()` в процессе, таймаут через `thread.join` | **EXEC-DISABLED (P1.1)** |
+| `baselogic/tests/plugins/_t_mvc_complex_code_problem.py` | `exec()` кода модели и тестов в процессе | **EXEC-DISABLED (P1.1)** |
+| `baselogic/tests/plugins/_t_spreadsheet_codegen.py` | `subprocess.run(python -I ...)` с полным `os.environ`, без лимитов | **EXEC-DISABLED (P1.1)** |
+| `baselogic/tests/plugins/_t_kotlin_code.py` | `JVMRunner` (kotlinc + java) | **EXEC-DISABLED (P1.1)** |
+| `baselogic/tests/plugins/_t_kotlin_repo_edit.py` | `execute_kotlin_code` → `JVMRunner` | **EXEC-DISABLED (P1.1)** |
+| `baselogic/tests/plugins/_t_complex_code_problem.py` | `exec()` кода модели и тестов | **EXEC-DISABLED (P0)** |
+| `baselogic/core/jvm_runner.py` | `kotlinc` + `java`; используется только отключёнными плагинами | **EXEC (subprocess), вне активного набора** |
+| `baselogic/core/isolated_runner.py` | единая точка исполнения: контейнер или процесс | **INFRA (исполнитель)** |
 
 ## Не является исполнением кода модели
 
-| Файл | Строки | Что делает |
-|---|---|---|
-| `t_async_context_hell.py` | 203 | `git clone` тестового репозитория |
-| `t_async_race_bug_hunt.py` | 206 | `git clone --depth 1` тестового репозитория |
-| `t_kmp_compose_bug_hunt.py` | 186 | `git clone` тестового репозитория |
-| `baselogic/core/system_checker.py` | 158–610 | инвентаризация системы (nvidia-smi, lscpu, wmic и т.п.) |
-| `baselogic/core/preflight.py` | 78 | опрос версий инструментов (`--version`) |
-| `baselogic/core/safe_evaluator.py` | 10 | AST-вычислитель; `eval()` только в докстринге |
-| `baselogic/core/llama_cpp_log_parser.py` | 111 | совпадение по слову `eval` в комментарии |
-| `baselogic/core/isolated_runner.py` | 301 | сам исполнитель (P1): запускает изолированные процессы |
+| Файл | Что делает |
+|---|---|
+| `t_async_context_hell.py`, `t_async_race_bug_hunt.py`, `t_kmp_compose_bug_hunt.py` | `git clone` тестового репозитория |
+| `baselogic/core/system_checker.py` | инвентаризация системы (nvidia-smi, wmic и т.п.) |
+| `baselogic/core/preflight.py` | опрос версий инструментов (`--version`) |
+| `baselogic/core/safe_evaluator.py` | AST-вычислитель; `eval()` только в докстринге |
+| `baselogic/core/llama_cpp_log_parser.py` | совпадение по слову `eval` в комментарии |
 
-## Известные ограничения текущего исполнителя
+## Гарантии и ограничения исполнителя (P1.1)
 
-1. `subprocess` не является песочницей: файловая система и сеть не изолируются ОС.
-2. Для Python включён best-effort guard: запрет `open()`/`os.open()` вне рабочего каталога,
-   исходящих соединений и `bind` на не-loopback адреса. Обходится через `ctypes`/`os.system`.
-3. Loopback-соединения остаются разрешёнными: их требует self-pipe `asyncio` на Windows.
-4. Для Node/TypeScript/Kotlin guard отсутствует: там доступны файловая система и сеть.
-5. Лимит памяти измеряется по RSS дерева процессов с частотой опроса 20 мс, поэтому
-   кратковременный всплеск между опросами может остаться незамеченным.
+Обеспечено на контейнерном backend'е: отдельная ФС, `--network=none`, лимиты
+CPU/памяти/PID ядром, read-only корень, без capabilities.
+
+Обеспечено на процессном backend'е (доверенный код / явный opt-in): временный
+рабочий каталог, очищенное окружение (без секретов), лимиты времени, RSS-памяти,
+числа процессов, CPU-времени и объёма вывода, гарантированное убийство дерева
+процессов, проверка целостности вердикта одноразовым маркером.
+
+Не обеспечено (осознанно, зафиксировано):
+
+1. `subprocess` — не песочница: без контейнера ФС и сеть не изолированы ОС.
+2. Python-guard (пути вне рабочего каталога, не-loopback соединения) —
+   best-effort: обходится через `ctypes`/`os.system`.
+3. Loopback-соединения разрешены: их требует self-pipe `asyncio` на Windows.
+4. Для Node/TypeScript/Kotlin в процессном backend'е guard отсутствует; эти языки
+   безопасны только в контейнере.
+5. Лимит памяти — опрос RSS дерева каждые 20 мс: всплеск между опросами может
+   проскочить.
+6. Код модели исполняется в одном процессе с доверенным хвостом тестов, поэтому
+   теоретически может интроспектировать его состояние. Отдельный процесс для
+   тестов — задача следующего этапа.

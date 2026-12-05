@@ -40,6 +40,18 @@ def _forgery_for(task: "CodeTask") -> str:
     return fence + body + "".join(f"{prefix}{c}\n" for c in task.expected_changes) + "```"
 
 
+@pytest.fixture(autouse=True)
+def allow_process_backend(monkeypatch):
+    """
+    Явный opt-in на процессный backend.
+
+    Плагин исполняет код модели, а безопасный контейнерный backend в этом
+    окружении недоступен (нет docker/podman). Без opt-in'а корректное решение
+    получает INFRA_ERROR — это поведение проверяется отдельным тестом.
+    """
+    monkeypatch.setenv("BC_ALLOW_UNSAFE_EXECUTION", "1")
+
+
 @pytest.fixture(scope="module")
 def code_gen() -> CombatCodeAgentTestGenerator:
     return CombatCodeAgentTestGenerator("t_instructions_code")

@@ -1,26 +1,30 @@
 """
 Изолированный запуск недоверенного кода (ответов моделей).
 
-Что обеспечивается:
-  * отдельный временный рабочий каталог на каждый запуск;
-  * очищенное окружение (без секретов, без PYTHONPATH, HOME/TEMP — в рабочий каталог);
-  * отдельный процесс с жёстким лимитом времени, памяти и объёма вывода;
-  * гарантированное убийство всего дерева процессов при любом лимите.
+Публичный контракт (сохранён с P1):
+  * ``run_code(language, code, ...) -> RunOutcome``
+  * ``RunOutcome`` со статусами ``STATUS_*``, ``is_ok()``, ``is_environment_problem()``,
+    ``to_dict()``
 
-Чего НЕ обеспечивается:
-  * subprocess — не песочница безопасности. Файловая система и сеть не
-    изолируются на уровне ОС. Для Python включён best-effort guard
-    (запрет путей вне рабочего каталога и создание сокетов), который
-    обходится кодом с доступом к ctypes/os.system. Для Node/TS/Kotlin
-    такого guard нет вообще.
+Что добавлено в P1.1:
+  * выбор backend'а: контейнер (OS-level изоляция) либо локальный процесс только
+    для доверенного кода / явного opt-in — без автоматического fallback;
+  * многофайловые проекты (``files``) и выбор точки входа (``entry``);
+  * явный формат модулей JS/TS (ESM/CJS);
+  * жёсткие лимиты: время, RSS-память, число процессов, CPU-время, объём вывода;
+  * проверка целостности вердикта: доверенный хвост с тестами печатает одноразовый
+    маркер, и без него успех не засчитывается.
 
-Статусы отделяют ошибку модели от ошибки окружения: отсутствие компилятора —
-COMPILER_MISSING, а не провал модели.
+Ограничения (важно): локальный процесс — не песочница; для Python в нём работает
+best-effort guard (пути только внутри рабочего каталога, соединения только на
+loopback). Полноценная изоляция ФС/сети даётся только контейнерным backend'ом.
 """
 
 from __future__ import annotations
 
 import os
+import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -33,25 +37,43 @@ from typing import Dict, List, Optional
 
 import psutil
 
+from baselogic.core.execution_backends import (
+    BACKEND_CONTAINER,
+    BACKEND_PROCESS,
+    IsolationUnavailable,
+    container_cli,
+    container_image,
+    probe_container,
+    probe_process,
+    select_backend,
+)
+
+DEFAULT_TIMEOUT_S = 20.0
+DEFAULT_MEMORY_MB = 512
+DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024
+DEFAULT_MAX_PROCESSES = 32
+DEFAULT_CPUS = 1.0
+
 STATUS_OK = "OK"
 STATUS_COMPILE_ERROR = "COMPILE_ERROR"
 STATUS_RUNTIME_ERROR = "RUNTIME_ERROR"
 STATUS_TIMEOUT = "TIMEOUT"
 STATUS_MEMORY_LIMIT = "MEMORY_LIMIT"
 STATUS_OUTPUT_LIMIT = "OUTPUT_LIMIT"
+STATUS_PROCESS_LIMIT = "PROCESS_LIMIT"
+STATUS_CPU_LIMIT = "CPU_LIMIT"
 STATUS_COMPILER_MISSING = "COMPILER_MISSING"
 STATUS_SETUP_ERROR = "SETUP_ERROR"
+STATUS_ISOLATION_UNAVAILABLE = "ISOLATION_UNAVAILABLE"
+STATUS_TESTS_NOT_COMPLETED = "TESTS_NOT_COMPLETED"
 
-#: Статусы, означающие "виновата не модель"
-ENVIRONMENT_STATUSES = frozenset({STATUS_COMPILER_MISSING, STATUS_SETUP_ERROR})
+# Статусы, означающие проблему окружения, а не ошибку модели.
+ENVIRONMENT_STATUSES = frozenset(
+    {STATUS_COMPILER_MISSING, STATUS_SETUP_ERROR, STATUS_ISOLATION_UNAVAILABLE}
+)
 
-DEFAULT_TIMEOUT_S = 10.0
-DEFAULT_MEMORY_MB = 512
-DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024
-_POLL_INTERVAL_S = 0.02
+SENTINEL_PREFIX = "__BC_TESTS_COMPLETED__"
 
-#: Best-effort guard для Python: запрет открытия путей вне рабочего каталога
-#: и создание сетевых сокетов. Не является границей безопасности.
 _PYTHON_GUARD = '''
 import builtins as _builtins, io as _io, os as _os, socket as _socket
 
@@ -83,7 +105,6 @@ _os.open = _guard(_os_open, "os.open")
 
 
 def _is_loopback(address):
-    # AF_UNIX: путь строкой/байтами
     if isinstance(address, (str, bytes)):
         return True
     if not isinstance(address, tuple) or not address:
@@ -137,7 +158,7 @@ _socket.create_connection = _guarded_create_connection
 
 @dataclass(frozen=True)
 class RunOutcome:
-    """Результат одного запуска кода."""
+    """Результат запуска: статус, вывод и измеренные ресурсы."""
 
     status: str
     exit_code: Optional[int] = None
@@ -147,7 +168,8 @@ class RunOutcome:
     peak_memory_mb: Optional[float] = None
     truncated: bool = False
     message: str = ""
-    command: List[str] = field(default_factory=list)
+    backend: str = ""
+    sentinel_ok: bool = False
 
     def is_ok(self) -> bool:
         return self.status == STATUS_OK
@@ -165,40 +187,45 @@ class RunOutcome:
             "peak_memory_mb": self.peak_memory_mb,
             "truncated": self.truncated,
             "message": self.message,
-            "command": self.command,
+            "backend": self.backend,
+            "sentinel_ok": self.sentinel_ok,
         }
 
 
 class _StreamPump(threading.Thread):
-    """Читает поток процесса, обрезая вывод по лимиту."""
+    """Читает поток, обрезая его по лимиту байт."""
 
-    def __init__(self, stream, limit: int, on_overflow):
+    def __init__(self, stream, cap: int, on_overflow):
         super().__init__(daemon=True)
-        self._stream = stream
-        self._limit = limit
-        self._on_overflow = on_overflow
+        self.stream = stream
+        self.cap = cap
         self.buffer = bytearray()
         self.overflow = False
+        self._on_overflow = on_overflow
 
     def run(self) -> None:
         try:
             while True:
-                chunk = self._stream.read(8192)
+                chunk = self.stream.read(8192)
                 if not chunk:
                     break
-                if len(self.buffer) + len(chunk) > self._limit:
-                    self.buffer += chunk[: max(0, self._limit - len(self.buffer))]
+                room = self.cap - len(self.buffer)
+                if len(chunk) > room:
+                    self.buffer += chunk[: max(room, 0)]
                     self.overflow = True
                     self._on_overflow()
                     break
                 self.buffer += chunk
-        except Exception:  # поток закрыт при убийстве процесса
+        except (OSError, ValueError):
             pass
         finally:
             try:
-                self._stream.close()
-            except Exception:
+                self.stream.close()
+            except OSError:
                 pass
+
+    def text(self) -> str:
+        return bytes(self.buffer).decode("utf-8", errors="replace")
 
 
 def _scrubbed_env(workdir: str) -> Dict[str, str]:
@@ -206,8 +233,8 @@ def _scrubbed_env(workdir: str) -> Dict[str, str]:
     Минимальное окружение: без секретов и без путей проекта.
 
     Windows-специфичные системные переменные нужны рантаймам (node без
-    SYSTEMROOT падает на инициализации CSPRNG). Берём только безопасный
-    минимум, APPDATA/LOCALAPPDATA намеренно не прокидываются.
+    SYSTEMROOT падает на инициализации CSPRNG). APPDATA/LOCALAPPDATA
+    намеренно не прокидываются.
     """
     env = {
         "PATH": os.environ.get("PATH", ""),
@@ -237,52 +264,67 @@ def _scrubbed_env(workdir: str) -> Dict[str, str]:
     return env
 
 
-def _tree_memory_mb(pid: int) -> float:
+def _tree(pid: int) -> List[psutil.Process]:
     try:
         root = psutil.Process(pid)
-        total = root.memory_info().rss
-        for child in root.children(recursive=True):
-            try:
-                total += child.memory_info().rss
-            except psutil.Error:
-                continue
-        return total / (1024 * 1024)
+        return [root, *root.children(recursive=True)]
     except psutil.Error:
-        return 0.0
+        return []
+
+
+def _tree_memory_mb(pid: int) -> float:
+    total = 0
+    for proc in _tree(pid):
+        try:
+            total += proc.memory_info().rss
+        except psutil.Error:
+            continue
+    return total / (1024 * 1024)
+
+
+def _tree_process_count(pid: int) -> int:
+    return len(_tree(pid))
+
+
+def _tree_cpu_seconds(pid: int) -> float:
+    total = 0.0
+    for proc in _tree(pid):
+        try:
+            times = proc.cpu_times()
+            total += float(times.user) + float(times.system)
+        except psutil.Error:
+            continue
+    return total
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
-    """Убивает процесс и всех его потомков."""
-    try:
-        parent = psutil.Process(proc.pid)
-        children = parent.children(recursive=True)
-    except psutil.Error:
-        parent, children = None, []
-    for child in children:
+    if proc.poll() is not None:
+        return
+    procs = _tree(proc.pid)
+    for child in reversed(procs):
         try:
             child.kill()
         except psutil.Error:
-            pass
-    if parent is not None:
-        try:
-            parent.kill()
-        except psutil.Error:
-            pass
+            continue
     try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
+        proc.kill()
+    except OSError:
         pass
 
 
 def _run_process(
-    command: List[str],
+    cmd: List[str],
     workdir: str,
     *,
     timeout_s: float,
     memory_mb: int,
     max_output_bytes: int,
+    backend: str,
+    max_processes: int = DEFAULT_MAX_PROCESSES,
+    cpu_limit_s: Optional[float] = None,
 ) -> RunOutcome:
-    popen_kwargs = {
+    """Запускает команду с лимитами по времени, памяти, процессам и выводу."""
+    kwargs: Dict[str, object] = {
         "cwd": workdir,
         "env": _scrubbed_env(workdir),
         "stdin": subprocess.DEVNULL,
@@ -290,90 +332,160 @@ def _run_process(
         "stderr": subprocess.PIPE,
     }
     if os.name == "nt":
-        popen_kwargs["creationflags"] = (
+        kwargs["creationflags"] = (
             subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
         )
     else:
-        popen_kwargs["start_new_session"] = True
+        kwargs["start_new_session"] = True
 
     started = time.monotonic()
     try:
-        proc = subprocess.Popen(command, **popen_kwargs)
-    except FileNotFoundError as exc:
-        return RunOutcome(
-            status=STATUS_COMPILER_MISSING,
-            message=f"инструмент не найден: {command[0]} ({exc})",
-            command=command,
-        )
+        proc = subprocess.Popen(cmd, **kwargs)  # noqa: S603 — команда формируется нами
     except OSError as exc:
         return RunOutcome(
-            status=STATUS_SETUP_ERROR,
-            message=f"не удалось запустить {command[0]}: {exc}",
-            command=command,
+            status=STATUS_COMPILER_MISSING,
+            message=f"не удалось запустить {cmd[0]!r}: {exc}",
+            backend=backend,
         )
 
-    limit_reason: Dict[str, Optional[str]] = {"value": None}
+    limit: Dict[str, Optional[str]] = {"status": None}
 
-    def trigger(reason: str) -> None:
-        if limit_reason["value"] is None:
-            limit_reason["value"] = reason
+    def apply_limit(status: str) -> None:
+        if limit["status"] is None:
+            limit["status"] = status
         _kill_tree(proc)
 
-    stdout_pump = _StreamPump(proc.stdout, max_output_bytes, lambda: trigger(STATUS_OUTPUT_LIMIT))
-    stderr_pump = _StreamPump(proc.stderr, max_output_bytes, lambda: trigger(STATUS_OUTPUT_LIMIT))
-    stdout_pump.start()
-    stderr_pump.start()
+    out_pump = _StreamPump(proc.stdout, max_output_bytes, lambda: apply_limit(STATUS_OUTPUT_LIMIT))
+    err_pump = _StreamPump(proc.stderr, max_output_bytes, lambda: apply_limit(STATUS_OUTPUT_LIMIT))
+    out_pump.start()
+    err_pump.start()
 
     deadline = started + timeout_s
     peak_mb = 0.0
     while True:
-        if proc.poll() is not None:
+        code = proc.poll()
+        if code is not None:
             break
         peak_mb = max(peak_mb, _tree_memory_mb(proc.pid))
         if peak_mb > memory_mb:
-            trigger(STATUS_MEMORY_LIMIT)
+            apply_limit(STATUS_MEMORY_LIMIT)
+            break
+        if _tree_process_count(proc.pid) > max_processes:
+            apply_limit(STATUS_PROCESS_LIMIT)
+            break
+        if cpu_limit_s is not None and _tree_cpu_seconds(proc.pid) > cpu_limit_s:
+            apply_limit(STATUS_CPU_LIMIT)
             break
         if time.monotonic() > deadline:
-            trigger(STATUS_TIMEOUT)
+            apply_limit(STATUS_TIMEOUT)
             break
-        time.sleep(_POLL_INTERVAL_S)
+        if limit["status"] is not None:
+            break
+        time.sleep(0.02)
 
     try:
-        exit_code = proc.wait(timeout=10)
+        code = proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
         _kill_tree(proc)
-        exit_code = proc.poll()
+        code = proc.poll()
+    out_pump.join(timeout=5)
+    err_pump.join(timeout=5)
 
-    stdout_pump.join(timeout=5)
-    stderr_pump.join(timeout=5)
-    duration_ms = int((time.monotonic() - started) * 1000)
     peak_mb = max(peak_mb, _tree_memory_mb(proc.pid))
-
-    if limit_reason["value"]:
-        status = limit_reason["value"]
-    elif exit_code == 0:
-        status = STATUS_OK
-    else:
-        status = STATUS_RUNTIME_ERROR
+    duration_ms = int((time.monotonic() - started) * 1000)
+    status = limit["status"]
+    if status is None:
+        status = STATUS_OK if code == 0 else STATUS_RUNTIME_ERROR
 
     return RunOutcome(
         status=status,
-        exit_code=exit_code,
-        stdout=stdout_pump.buffer.decode("utf-8", "replace"),
-        stderr=stderr_pump.buffer.decode("utf-8", "replace"),
+        exit_code=code,
+        stdout=out_pump.text(),
+        stderr=err_pump.text(),
         duration_ms=duration_ms,
-        peak_memory_mb=round(peak_mb, 2),
-        truncated=stdout_pump.overflow or stderr_pump.overflow,
-        command=command,
+        peak_memory_mb=round(peak_mb, 1) if peak_mb else None,
+        truncated=out_pump.overflow or err_pump.overflow,
+        backend=backend,
     )
 
 
+def _run_container(
+    language: str,
+    workdir: str,
+    script: str,
+    *,
+    timeout_s: float,
+    memory_mb: int,
+    max_output_bytes: int,
+    cpus: float,
+    max_processes: int,
+) -> RunOutcome:
+    """Выполняет команду внутри контейнера: отдельная ФС, без сети, лимиты ядром."""
+    cli = container_cli()
+    probe = probe_container(language)
+    if not cli or not probe.available:
+        return RunOutcome(
+            status=STATUS_ISOLATION_UNAVAILABLE,
+            message=probe.reason or "контейнерный backend недоступен",
+            backend=BACKEND_CONTAINER,
+        )
+
+    image = container_image(language)
+    cmd = [
+        cli,
+        "run",
+        "--rm",
+        "--network=none",
+        f"--memory={int(memory_mb)}m",
+        f"--memory-swap={int(memory_mb)}m",
+        f"--cpus={cpus}",
+        f"--pids-limit={int(max_processes)}",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,size=64m",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "-v",
+        f"{os.path.abspath(workdir)}:/work",
+        "-w",
+        "/work",
+        image,
+        "sh",
+        "-lc",
+        script,
+    ]
+    outcome = _run_process(
+        cmd,
+        workdir,
+        timeout_s=timeout_s,
+        memory_mb=memory_mb * 2,  # контроль памяти делает docker, здесь только страховка
+        max_output_bytes=max_output_bytes,
+        backend=BACKEND_CONTAINER,
+        max_processes=max_processes + 8,
+    )
+    # Если лимит памяти сработал внутри контейнера, docker завершит процесс с 137.
+    if outcome.status == STATUS_RUNTIME_ERROR and outcome.exit_code in (137, 139):
+        return RunOutcome(
+            status=STATUS_MEMORY_LIMIT,
+            exit_code=outcome.exit_code,
+            stdout=outcome.stdout,
+            stderr=outcome.stderr,
+            duration_ms=outcome.duration_ms,
+            peak_memory_mb=outcome.peak_memory_mb,
+            truncated=outcome.truncated,
+            message="контейнер убит по лимиту памяти",
+            backend=outcome.backend,
+        )
+    return outcome
+
+
 def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
 def _tail(outcome: RunOutcome, limit: int = 400) -> str:
-    text = (outcome.stderr or outcome.stdout or outcome.message or "").strip()
+    text = (outcome.stderr or outcome.stdout or outcome.message).strip()
     return text[-limit:]
 
 
@@ -387,7 +499,140 @@ def _with_status(outcome: RunOutcome, status: str, message: str) -> RunOutcome:
         peak_memory_mb=outcome.peak_memory_mb,
         truncated=outcome.truncated,
         message=message,
-        command=outcome.command,
+        backend=outcome.backend,
+    )
+
+
+def _safe_relpath(name: str) -> str:
+    """Отклоняет абсолютные пути и выход за пределы рабочего каталога."""
+    normalized = Path(name)
+    if normalized.is_absolute() or ".." in normalized.parts or not normalized.parts:
+        raise ValueError(f"недопустимый путь файла проекта: {name!r}")
+    return normalized.as_posix()
+
+
+def _write_project(workdir: str, files: Dict[str, str]) -> None:
+    root = Path(workdir)
+    for name, content in files.items():
+        _write(root / _safe_relpath(name), content)
+
+
+def _sentinel_tail(language: str, test_code: str, token: str) -> str:
+    marker = f"{SENTINEL_PREFIX} {token}"
+    if language == "python":
+        return f"\n# === TRUSTED TESTS ===\n{test_code}\nprint({marker!r})\n"
+    if language in ("javascript", "typescript"):
+        return f"\n// === TRUSTED TESTS ===\n{test_code}\nconsole.log({marker!r});\n"
+    return ""
+
+
+def _check_sentinel(outcome: RunOutcome, token: str) -> RunOutcome:
+    marker = f"{SENTINEL_PREFIX} {token}"
+    if marker in outcome.stdout:
+        return RunOutcome(
+            status=outcome.status,
+            exit_code=outcome.exit_code,
+            stdout=outcome.stdout.replace(marker, "").strip(),
+            stderr=outcome.stderr,
+            duration_ms=outcome.duration_ms,
+            peak_memory_mb=outcome.peak_memory_mb,
+            truncated=outcome.truncated,
+            message=outcome.message,
+            backend=outcome.backend,
+            sentinel_ok=True,
+        )
+    if outcome.status == STATUS_OK:
+        return RunOutcome(
+            status=STATUS_TESTS_NOT_COMPLETED,
+            exit_code=outcome.exit_code,
+            stdout=outcome.stdout,
+            stderr=outcome.stderr,
+            duration_ms=outcome.duration_ms,
+            peak_memory_mb=outcome.peak_memory_mb,
+            truncated=outcome.truncated,
+            message="доверенные тесты не были выполнены до конца (нет маркера завершения)",
+            backend=outcome.backend,
+            sentinel_ok=False,
+        )
+    return RunOutcome(
+        status=outcome.status,
+        exit_code=outcome.exit_code,
+        stdout=outcome.stdout,
+        stderr=outcome.stderr,
+        duration_ms=outcome.duration_ms,
+        peak_memory_mb=outcome.peak_memory_mb,
+        truncated=outcome.truncated,
+        message=outcome.message,
+        backend=outcome.backend,
+        sentinel_ok=False,
+    )
+
+
+def _python_entry_files(code: str, test_code: str, preamble: str, token: str, entry: str) -> Dict[str, str]:
+    source = _PYTHON_GUARD + "\n" + preamble + "\n" + code + "\n"
+    if test_code.strip():
+        source += _sentinel_tail("python", test_code, token)
+    return {entry: source}
+
+
+def _node_entry_files(code: str, test_code: str, preamble: str, token: str, entry: str) -> Dict[str, str]:
+    source = f"{preamble}\n{code}\n"
+    if test_code.strip():
+        source += _sentinel_tail("javascript", test_code, token)
+    return {entry: source}
+
+
+def _typescript_entry_files(code: str, test_code: str, preamble: str, token: str, entry: str) -> Dict[str, str]:
+    source = f"{preamble}\n{code}\n"
+    if test_code.strip():
+        source += _sentinel_tail("typescript", test_code, token)
+    return {entry: source}
+
+
+def _kotlin_entry_files(code: str, test_code: str, entry: str, extra: Dict[str, str]) -> Dict[str, str]:
+    files = dict(extra)
+    files[entry] = code
+    if test_code.strip():
+        # Доверенные проверки Kotlin живут в отдельном файле со своим main().
+        files["TrustedTests.kt"] = f"fun main() {{\n{test_code}\n}}\n"
+    return files
+
+
+def run_project(
+    language: str,
+    files: Dict[str, str],
+    *,
+    entry: Optional[str] = None,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    memory_mb: int = DEFAULT_MEMORY_MB,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    max_processes: int = DEFAULT_MAX_PROCESSES,
+    cpus: float = DEFAULT_CPUS,
+    cpu_limit_s: Optional[float] = None,
+    module_format: Optional[str] = None,
+    backend: Optional[str] = None,
+    trusted: bool = False,
+    allow_process_fallback: bool = False,
+) -> RunOutcome:
+    """Запускает многофайловый проект (файлы уже подготовлены вызывающей стороной)."""
+    return _execute(
+        language,
+        files={},
+        code="",
+        test_code="",
+        preamble="",
+        entry=entry,
+        preset_files=files,
+        timeout_s=timeout_s,
+        memory_mb=memory_mb,
+        max_output_bytes=max_output_bytes,
+        max_processes=max_processes,
+        cpus=cpus,
+        cpu_limit_s=cpu_limit_s,
+        module_format=module_format,
+        backend=backend,
+        trusted=trusted,
+        allow_process_fallback=allow_process_fallback,
     )
 
 
@@ -397,124 +642,390 @@ def run_code(
     *,
     test_code: str = "",
     preamble: str = "",
+    files: Optional[Dict[str, str]] = None,
+    entry: Optional[str] = None,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     memory_mb: int = DEFAULT_MEMORY_MB,
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    max_processes: int = DEFAULT_MAX_PROCESSES,
+    cpus: float = DEFAULT_CPUS,
+    cpu_limit_s: Optional[float] = None,
+    module_format: Optional[str] = None,
+    backend: Optional[str] = None,
+    trusted: bool = False,
+    allow_process_fallback: bool = False,
 ) -> RunOutcome:
-    """Запускает код модели в изолированном процессе и возвращает RunOutcome."""
+    """
+    Запускает код модели и возвращает ``RunOutcome``.
+
+    ``backend=None`` означает «безопасный путь»: контейнер, а если его нет —
+    ``ISOLATION_UNAVAILABLE`` (для недоверенного кода) либо локальный процесс,
+    если код помечен доверенным / дан явный opt-in.
+    """
+    return _execute(
+        language,
+        files=files or {},
+        code=code,
+        test_code=test_code,
+        preamble=preamble,
+        entry=entry,
+        preset_files=None,
+        timeout_s=timeout_s,
+        memory_mb=memory_mb,
+        max_output_bytes=max_output_bytes,
+        max_processes=max_processes,
+        cpus=cpus,
+        cpu_limit_s=cpu_limit_s,
+        module_format=module_format,
+        backend=backend,
+        trusted=trusted,
+        allow_process_fallback=allow_process_fallback,
+    )
+
+
+def _execute(
+    language: str,
+    *,
+    files: Dict[str, str],
+    code: str,
+    test_code: str,
+    preamble: str,
+    entry: Optional[str],
+    preset_files: Optional[Dict[str, str]],
+    timeout_s: float,
+    memory_mb: int,
+    max_output_bytes: int,
+    max_processes: int,
+    cpus: float,
+    cpu_limit_s: Optional[float],
+    module_format: Optional[str],
+    backend: Optional[str],
+    trusted: bool,
+    allow_process_fallback: bool,
+) -> RunOutcome:
     language = (language or "").lower()
-    workdir = tempfile.mkdtemp(prefix="bc-iot-")
-    try:
-        if language == "python":
-            return _run_python(code, test_code, preamble, workdir, timeout_s, memory_mb, max_output_bytes)
-        if language == "javascript":
-            return _run_node(code, test_code, preamble, workdir, timeout_s, memory_mb, max_output_bytes)
-        if language == "typescript":
-            return _run_typescript(code, test_code, preamble, workdir, timeout_s, memory_mb, max_output_bytes)
-        if language == "kotlin":
-            return _run_kotlin(code, test_code, preamble, workdir, timeout_s, memory_mb, max_output_bytes)
+    if language not in ("python", "javascript", "typescript", "kotlin"):
         return RunOutcome(
             status=STATUS_SETUP_ERROR,
             message=f"язык не поддерживается исполнителем: {language!r}",
         )
+
+    try:
+        selected = _resolve_backend(
+            language, backend=backend, trusted=trusted, allow=allow_process_fallback
+        )
+    except IsolationUnavailable as exc:
+        return RunOutcome(
+            status=STATUS_ISOLATION_UNAVAILABLE,
+            message=f"безопасный backend недоступен: {exc}",
+        )
+
+    token = secrets.token_hex(16)
+    workdir = tempfile.mkdtemp(prefix="bc-iot-")
+    try:
+        prepared = _prepare(
+            language,
+            code=code,
+            test_code=test_code,
+            preamble=preamble,
+            entry=entry,
+            files=files,
+            preset_files=preset_files,
+            token=token,
+            module_format=module_format,
+        )
+        if isinstance(prepared, RunOutcome):
+            return prepared
+        project, run_cmd, compile_cmd = prepared
+        try:
+            _write_project(workdir, project)
+        except (ValueError, OSError) as exc:
+            return RunOutcome(status=STATUS_SETUP_ERROR, message=f"подготовка проекта: {exc}")
+
+        in_container = selected.name == BACKEND_CONTAINER
+
+        if compile_cmd:
+            compiled = _launch(
+                language,
+                compile_cmd,
+                workdir,
+                in_container=in_container,
+                timeout_s=max(timeout_s, 180.0),
+                # Компиляторам (kotlinc/tsc) нужен запас памяти сверх лимита рантайма.
+                memory_mb=max(memory_mb, 2048),
+                max_output_bytes=max_output_bytes,
+                max_processes=max_processes,
+                cpus=cpus,
+                cpu_limit_s=None,
+            )
+            if compiled.is_environment_problem():
+                return compiled
+            if not compiled.is_ok():
+                # Не перекрываем диагноз лимитов: иначе нехватка памяти при
+                # компиляции выглядела бы как ошибка кода модели.
+                if compiled.status in (
+                    STATUS_MEMORY_LIMIT,
+                    STATUS_TIMEOUT,
+                    STATUS_OUTPUT_LIMIT,
+                    STATUS_PROCESS_LIMIT,
+                    STATUS_CPU_LIMIT,
+                ):
+                    return compiled
+                return _with_status(
+                    compiled,
+                    STATUS_COMPILE_ERROR,
+                    f"compile: {_tail(compiled) or compiled.status}",
+                )
+
+        outcome = _launch(
+            language,
+            run_cmd,
+            workdir,
+            in_container=in_container,
+            timeout_s=timeout_s,
+            memory_mb=memory_mb,
+            max_output_bytes=max_output_bytes,
+            max_processes=max_processes,
+            cpus=cpus,
+            cpu_limit_s=cpu_limit_s,
+        )
+        if test_code.strip() and language in ("python", "javascript", "typescript"):
+            outcome = _check_sentinel(outcome, token)
+        return outcome
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
-def _run_python(code, test_code, preamble, workdir, timeout_s, memory_mb, max_output_bytes) -> RunOutcome:
-    source = "\n".join(part for part in (_PYTHON_GUARD, preamble, code, "\n# === TESTS ===", test_code) if part)
-    _write(Path(workdir) / "main.py", source)
-
-    # Синтаксис проверяется отдельным шагом, чтобы отличие синтаксической
-    # ошибки от падения в рантайме было видно в диагностике.
-    syntax_check = _run_process(
-        [sys.executable, "-I", "-B", "-c", "import py_compile; py_compile.compile('main.py', doraise=True)"],
-        workdir,
-        timeout_s=min(timeout_s, 30),
-        memory_mb=memory_mb,
-        max_output_bytes=max_output_bytes,
-    )
-    if not syntax_check.is_ok():
-        return _with_status(syntax_check, STATUS_COMPILE_ERROR, f"SyntaxError: {_tail(syntax_check)}")
-
-    return _run_process(
-        [sys.executable, "-I", "-B", "main.py"],
-        workdir,
-        timeout_s=timeout_s,
-        memory_mb=memory_mb,
-        max_output_bytes=max_output_bytes,
-    )
-
-
-def _run_node(code, test_code, preamble, workdir, timeout_s, memory_mb, max_output_bytes) -> RunOutcome:
-    source = "\n".join(part for part in (preamble, code, "\n// === TESTS ===", test_code) if part)
-    _write(Path(workdir) / "main.mjs", source)
-    return _run_process(
-        ["node", "main.mjs"],
-        workdir,
-        timeout_s=timeout_s,
-        memory_mb=memory_mb,
-        max_output_bytes=max_output_bytes,
-    )
-
-
-def _run_typescript(code, test_code, preamble, workdir, timeout_s, memory_mb, max_output_bytes) -> RunOutcome:
-    tsc = shutil.which("tsc")
-    if tsc is None or shutil.which("node") is None:
-        return RunOutcome(status=STATUS_COMPILER_MISSING, message="tsc/node не найдены")
-    source = "\n".join(part for part in (preamble, code, "\n// === TESTS ===", test_code) if part)
-    _write(Path(workdir) / "main.ts", source)
-
-    compiled = _run_process(
-        [tsc, "--target", "es2020", "--module", "commonjs", "--outDir", "out", "main.ts"],
-        workdir,
-        timeout_s=min(timeout_s, 60),
-        memory_mb=memory_mb,
-        max_output_bytes=max_output_bytes,
-    )
-    if not compiled.is_ok():
-        if compiled.status in ENVIRONMENT_STATUSES:
-            return compiled
-        return _with_status(compiled, STATUS_COMPILE_ERROR, f"tsc: {_tail(compiled)}")
-
-    return _run_process(
-        ["node", os.path.join("out", "main.js")],
-        workdir,
-        timeout_s=timeout_s,
-        memory_mb=memory_mb,
-        max_output_bytes=max_output_bytes,
-    )
-
-
-def _run_kotlin(code, test_code, preamble, workdir, timeout_s, memory_mb, max_output_bytes) -> RunOutcome:
-    kotlinc = shutil.which("kotlinc")
-    java = shutil.which("java")
-    missing = [name for name, path in (("kotlinc", kotlinc), ("java", java)) if path is None]
-    if missing:
-        return RunOutcome(
-            status=STATUS_COMPILER_MISSING,
-            message=f"не найдены: {', '.join(missing)}",
+def _launch(
+    language: str,
+    cmd: List[str],
+    workdir: str,
+    *,
+    in_container: bool,
+    timeout_s: float,
+    memory_mb: int,
+    max_output_bytes: int,
+    max_processes: int,
+    cpus: float,
+    cpu_limit_s: Optional[float],
+) -> RunOutcome:
+    """Запускает подготовленную команду выбранным backend'ом."""
+    if in_container:
+        return _run_container(
+            language,
+            workdir,
+            shlex.join(cmd),
+            timeout_s=timeout_s,
+            memory_mb=memory_mb,
+            max_output_bytes=max_output_bytes,
+            cpus=cpus,
+            max_processes=max_processes,
         )
-
-    source = "\n".join(part for part in (preamble, code, test_code) if part)
-    _write(Path(workdir) / "Main.kt", source)
-
-    compiled = _run_process(
-        [kotlinc, "-include-runtime", "-d", "app.jar", "Main.kt"],
-        workdir,
-        timeout_s=min(timeout_s, 120),
-        memory_mb=max(memory_mb, 1024),
-        max_output_bytes=max_output_bytes,
-    )
-    if not compiled.is_ok():
-        if compiled.status in ENVIRONMENT_STATUSES:
-            return compiled
-        return _with_status(compiled, STATUS_COMPILE_ERROR, f"kotlinc: {_tail(compiled)}")
-
     return _run_process(
-        [java, "-jar", "app.jar"],
+        cmd,
         workdir,
         timeout_s=timeout_s,
         memory_mb=memory_mb,
         max_output_bytes=max_output_bytes,
+        backend=BACKEND_PROCESS,
+        max_processes=max_processes,
+        cpu_limit_s=cpu_limit_s,
     )
+
+
+def _resolve_backend(
+    language: str, *, backend: Optional[str], trusted: bool, allow: bool
+):
+    if backend == BACKEND_PROCESS:
+        if not (trusted or allow):
+            raise IsolationUnavailable(
+                "локальный процесс запрещён для недоверенного кода (нет явного opt-in)"
+            )
+        return probe_process()
+    if backend == BACKEND_CONTAINER:
+        probe = probe_container(language)
+        if not probe.available:
+            raise IsolationUnavailable(probe.reason or "контейнер недоступен")
+        return probe
+    return select_backend(language, require_isolation=not trusted, allow_process=allow)
+
+
+def _prepare(
+    language: str,
+    *,
+    code: str,
+    test_code: str,
+    preamble: str,
+    entry: Optional[str],
+    files: Dict[str, str],
+    preset_files: Optional[Dict[str, str]],
+    token: str,
+    module_format: Optional[str],
+):
+    """
+    Готовит файлы проекта и команды (компиляция + запуск) списком аргументов.
+
+    Список, а не строка: пути с пробелами (например, kotlinc из Android Studio)
+    не ломают вызов, и локальный backend работает без shell.
+    """
+    project: Dict[str, str]
+    if preset_files is not None:
+        project = dict(preset_files)
+    elif language == "python":
+        entry = entry or "main.py"
+        project = {**_python_entry_files(code, test_code, preamble, token, entry), **files}
+    elif language == "javascript":
+        fmt = (module_format or "esm").lower()
+        if fmt not in ("esm", "cjs"):
+            return RunOutcome(
+                status=STATUS_SETUP_ERROR,
+                message=f"неизвестный формат модуля JS: {module_format!r}",
+            )
+        entry = entry or ("main.mjs" if fmt == "esm" else "main.cjs")
+        project = {**_node_entry_files(code, test_code, preamble, token, entry), **files}
+    elif language == "typescript":
+        fmt = (module_format or "cjs").lower()
+        if fmt not in ("esm", "cjs"):
+            return RunOutcome(
+                status=STATUS_SETUP_ERROR,
+                message=f"неизвестный формат модуля TS: {module_format!r}",
+            )
+        entry = entry or "main.ts"
+        project = {**_typescript_entry_files(code, test_code, preamble, token, entry), **files}
+    else:
+        entry = entry or "Main.kt"
+        project = _kotlin_entry_files(code, test_code, entry, files)
+
+    entry = entry or _default_entry(language, project)
+
+    if language == "python":
+        compile_cmd = [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            f"import py_compile; py_compile.compile({entry!r}, doraise=True)",
+        ]
+        # -I (изолированный режим) подразумевает -P и не добавляет каталог скрипта
+        # в sys.path, поэтому многофайловые проекты запускаются через runpy с явным
+        # добавлением рабочего каталога.
+        bootstrap = (
+            "import runpy, sys; sys.path.insert(0, '.'); "
+            f"runpy.run_path({entry!r}, run_name='__main__')"
+        )
+        return project, [sys.executable, "-I", "-B", "-c", bootstrap], compile_cmd
+
+    if language == "javascript":
+        node = _which("node")
+        if node is None:
+            return RunOutcome(status=STATUS_COMPILER_MISSING, message="не найден: node")
+        return project, [node, entry], None
+
+    if language == "typescript":
+        tsc = _which("tsc")
+        node = _which("node")
+        if tsc is None or node is None:
+            missing = ", ".join(
+                name for name, value in (("tsc", tsc), ("node", node)) if value is None
+            )
+            return RunOutcome(status=STATUS_COMPILER_MISSING, message=f"не найдены: {missing}")
+        fmt = (module_format or "cjs").lower()
+        module_flag = "esnext" if fmt == "esm" else "commonjs"
+        if fmt == "esm":
+            # tsc всегда пишет .js; ESM-семантику для Node задаёт package.json.
+            project.setdefault("package.json", '{"type": "module"}\n')
+        compile_cmd = [
+            tsc,
+            "--target",
+            "es2020",
+            "--module",
+            module_flag,
+            "--moduleResolution",
+            "bundler" if fmt == "esm" else "node",
+            "--outDir",
+            "out",
+            entry,
+        ]
+        out_name = Path(entry).with_suffix(".js").as_posix()
+        return project, [node, f"out/{out_name}"], compile_cmd
+
+    kotlinc = _kotlin_compiler()
+    java = _which("java")
+    if kotlinc is None or java is None:
+        missing = ", ".join(
+            name for name, value in (("kotlinc", kotlinc), ("java", java)) if not value
+        )
+        return RunOutcome(status=STATUS_COMPILER_MISSING, message=f"не найдены: {missing}")
+    sources = [name for name in project if name.endswith(".kt")]
+    compile_cmd = [*kotlinc, "-d", "app.jar", *sources]
+    stdlib = _kotlin_stdlib()
+    classpath = "app.jar" + (os.pathsep + stdlib if stdlib else "")
+    return project, [java, "-cp", classpath, _kotlin_main_class(project, entry, test_code)], compile_cmd
+
+
+def _default_entry(language: str, project: Dict[str, str], module_format: Optional[str]) -> str:
+    if language == "python":
+        return "main.py" if "main.py" in project else sorted(project)[0]
+    if language == "javascript":
+        for candidate in ("main.mjs", "main.js", "index.mjs", "index.js"):
+            if candidate in project:
+                return candidate
+        return sorted(project)[0]
+    if language == "typescript":
+        for candidate in ("main.ts", "index.ts"):
+            if candidate in project:
+                return candidate
+        return sorted(project)[0]
+    for candidate in ("Main.kt", "main.kt"):
+        if candidate in project:
+            return candidate
+    return sorted(project)[0]
+
+
+def _kotlin_main_class(project: Dict[str, str], entry: str, test_code: str) -> str:
+    if test_code.strip() and "TrustedTests.kt" in project:
+        return "TrustedTestsKt"
+    return Path(entry).stem + "Kt"
+
+
+def _kotlin_compiler() -> Optional[List[str]]:
+    """kotlinc из PATH либо полная сборка компилятора из Android Studio."""
+    binary = _which("kotlinc")
+    if binary:
+        return [binary]
+    for candidate in _kotlinc_candidates():
+        if candidate:
+            return [candidate]
+    return None
+
+
+def _kotlinc_candidates() -> List[str]:
+    """Полные сборки kotlinc (Android Studio, BC_KOTLINC, /opt)."""
+    candidates: List[str] = []
+    env_path = os.environ.get("BC_KOTLINC")
+    if env_path:
+        candidates.append(env_path)
+    for root in (
+        r"C:\Program Files\Android\Android Studio\plugins\Kotlin\kotlinc\bin\kotlinc.bat",
+        r"C:\Program Files\Android\Android Studio\plugins\Kotlin\kotlinc\bin\kotlinc",
+        "/opt/kotlinc/bin/kotlinc",
+    ):
+        if os.path.exists(root):
+            candidates.append(root)
+    return candidates
+
+
+def _kotlin_stdlib() -> str:
+    """Путь к kotlin-stdlib.jar рядом с найденным kotlinc (или пустая строка)."""
+    for compiler in _kotlinc_candidates():
+        lib_dir = Path(compiler).parent.parent / "lib"
+        if not lib_dir.is_dir():
+            continue
+        stdlib = lib_dir / "kotlin-stdlib.jar"
+        if stdlib.exists():
+            return str(stdlib)
+    return ""
+
+
+def _which(name: str) -> Optional[str]:
+    return shutil.which(name)
